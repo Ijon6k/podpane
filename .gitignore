@@ -1,0 +1,8 @@
+# Hasil build
+/target
+
+# Binary hasil build yang dikumpulkan manual
+/dist
+
+# Installer sementara
+/.setup
