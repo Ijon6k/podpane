@@ -1,4 +1,6 @@
-# Podpane
+<p align="center">
+  <img src="assets/logo-title.svg" alt="Podpane" width="240">
+</p>
 
 Container management for machines you already have.
 
