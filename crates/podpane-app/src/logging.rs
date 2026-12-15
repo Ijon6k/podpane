@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use podpane_core::diagnostics::CrashReport;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
-/// Initializes daily rolling file logging and installs the local panic hook.
 pub fn init(logs_dir: &Path) -> Result<WorkerGuard> {
     fs::create_dir_all(logs_dir)
         .with_context(|| format!("failed to create logs directory {}", logs_dir.display()))?;
@@ -52,20 +52,17 @@ fn write_crash_file(logs_dir: &Path, info: &PanicHookInfo<'_>) -> std::io::Resul
         .location()
         .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
         .unwrap_or_else(|| "unknown".to_string());
-    let backtrace = Backtrace::force_capture();
+    let backtrace = Backtrace::force_capture().to_string();
 
-    let body = format!(
-        "podpane {} ({} {})\ntimestamp_unix: {}\nlocation: {}\npanic: {}\n\nbacktrace:\n{}",
+    let report = CrashReport::new(
         podpane_core::APP_VERSION,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
         epoch_secs,
         location,
         payload,
-        backtrace
+        backtrace,
     );
 
-    fs::write(&crash_path, body)?;
+    fs::write(&crash_path, report.format_sanitized())?;
     fs::write(logs_dir.join(".last_crash_unread"), filename)
 }
 
