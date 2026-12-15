@@ -1,0 +1,27 @@
+[package]
+name = "podpane-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+podpane-core.workspace = true
+podpane-platform.workspace = true
+podpane-ui.workspace = true
+gpui-kit.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+
+[dev-dependencies]
+podpane-engine.workspace = true
+
+[lints]
+workspace = true
