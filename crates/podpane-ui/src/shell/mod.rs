@@ -14,8 +14,9 @@ use podpane_core::safety::WriteLockMode;
 
 use crate::components::{PaneButton, WriteLockPill};
 use crate::features::{
-    containers::render_containers, home::render_home, images::render_images,
-    networks::render_networks, placeholder::render_route_placeholder, volumes::render_volumes,
+    containers::render_containers, deploy::render_deploy, home::render_home, images::render_images,
+    networks::render_networks, placeholder::render_route_placeholder, pods::render_pods,
+    volumes::render_volumes,
 };
 use crate::overlays::{OverlayInputs, render_active_overlay};
 use crate::state::{ActiveOverlay, AppRoute, AppState, SettingsTab};
@@ -39,6 +40,8 @@ pub struct AppRoot {
     pub network_name_input: Entity<InputState>,
     pub network_subnet_input: Entity<InputState>,
     pub network_gateway_input: Entity<InputState>,
+    pub pod_name_input: Entity<InputState>,
+    pub pod_port_input: Entity<InputState>,
 }
 
 impl std::fmt::Debug for AppRoot {
@@ -74,6 +77,9 @@ impl AppRoot {
             cx.new(|cx| InputState::new(window, cx).placeholder("172.24.0.0/16"));
         let network_gateway_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("172.24.0.1"));
+        let pod_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("web-pod"));
+        let pod_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1:8080:8080"));
 
         Self {
             state,
@@ -90,6 +96,8 @@ impl AppRoot {
             network_name_input,
             network_subnet_input,
             network_gateway_input,
+            pod_name_input,
+            pod_port_input,
         }
     }
 
@@ -117,6 +125,8 @@ impl Render for AppRoot {
         let body_content = match state_snapshot.active_route {
             AppRoute::Home => render_home(&state_snapshot, cx),
             AppRoute::Containers => render_containers(&state_snapshot, cx),
+            AppRoute::PodsQuadlets => render_pods(&state_snapshot, cx),
+            AppRoute::Deploy => render_deploy(&state_snapshot, cx),
             AppRoute::Images => render_images(&state_snapshot, cx),
             AppRoute::Volumes => render_volumes(&state_snapshot, cx),
             AppRoute::Networks => render_networks(&state_snapshot, cx),
@@ -140,6 +150,8 @@ impl Render for AppRoot {
             network_name_input: self.network_name_input.clone(),
             network_subnet_input: self.network_subnet_input.clone(),
             network_gateway_input: self.network_gateway_input.clone(),
+            pod_name_input: self.pod_name_input.clone(),
+            pod_port_input: self.pod_port_input.clone(),
         };
         let overlay = render_active_overlay(&state_snapshot, &overlay_inputs, cx);
 

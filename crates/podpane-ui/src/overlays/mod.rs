@@ -3,6 +3,7 @@ pub mod command_palette;
 pub mod confirm_action;
 pub mod connect_host;
 pub mod create_network;
+pub mod create_pod;
 pub mod create_volume;
 pub mod engine_error;
 pub mod host_key_trust;
@@ -34,6 +35,8 @@ pub struct OverlayInputs {
     pub network_name_input: Entity<InputState>,
     pub network_subnet_input: Entity<InputState>,
     pub network_gateway_input: Entity<InputState>,
+    pub pod_name_input: Entity<InputState>,
+    pub pod_port_input: Entity<InputState>,
 }
 
 pub fn render_active_overlay(
@@ -72,6 +75,7 @@ pub fn render_active_overlay(
         ActiveOverlay::CreateNetwork => {
             create_network::render_create_network_modal(state, inputs, cx)
         }
+        ActiveOverlay::CreatePod => create_pod::render_create_pod_modal(state, inputs, cx),
         ActiveOverlay::PortForwardPopover => port_popover::render_port_popover(state, cx),
         ActiveOverlay::ConfirmAction => confirm_action::render_confirm_action_modal(state, cx),
     };

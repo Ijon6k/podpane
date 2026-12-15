@@ -43,6 +43,10 @@ pub fn render_confirm_action_modal(
             format!("Remove network \"{name}\"?"),
             "Containers must be disconnected before removing a custom network.".to_string(),
         ),
+        ConfirmActionKind::RemovePod { name, .. } => (
+            format!("Remove pod \"{name}\"?"),
+            "Stops the pod and removes its infra container and member bindings.".to_string(),
+        ),
     };
 
     div()

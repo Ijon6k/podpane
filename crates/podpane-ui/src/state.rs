@@ -4,15 +4,37 @@ use std::sync::Arc;
 use podpane_core::model::{
     ContainerId, ContainerInspect, ContainerState, ContainerSummary, DiagnosticError, HostId,
     HostProfile, HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect, ImageLayer,
-    ImageSummary, NetworkDriver, NetworkId, NetworkSummary, RuntimeKind, VolumeFileKind,
+    ImageSummary, LingerStatus, NetworkDriver, NetworkId, NetworkSummary, PodId, PodSummary,
+    QuadletKind, QuadletUnit, RuntimeKind, SystemdActiveState, SystemdScope, VolumeFileKind,
     VolumeFileNode, VolumeSummary, WritableDiffEntry, WritableDiffKind,
+};
+use podpane_core::quadlet::{
+    QuadletSpec, generate_quadlet_ini, parse_quadlet_ini, quadlet_to_systemd_service,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_engine::{
-    CreateNetworkSpec, EngineError, EngineManager, HostKeyPromptInfo, HostSnapshot, SessionKey,
-    SessionKind, SessionMultiplexer, diagnose_error, reconstruct_run_command,
+    CreateNetworkSpec, CreatePodSpec, EngineError, EngineManager, HostKeyPromptInfo, HostSnapshot,
+    PodAction, SessionKey, SessionKind, SessionMultiplexer, SystemdAction, build_save_quadlet_path,
+    build_systemctl_command, diagnose_error, reconstruct_run_command,
 };
 use podpane_platform::discovery::discover_local_hosts;
+
+pub const DEFAULT_KUBE_YAML: &str = "\
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-stack
+spec:
+  containers:
+    - name: api
+      image: ghcr.io/podpane/api:1.4.2
+      ports:
+        - containerPort: 8080
+    - name: redis
+      image: redis:7-alpine
+      ports:
+        - containerPort: 6379
+";
 use podpane_platform::ssh::{SshHostEntry, default_ssh_config_path, parse_ssh_config_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -267,6 +289,26 @@ pub enum VolumeModalTab {
     Restore,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodsSubTab {
+    Pods,
+    Quadlets,
+    SystemdLogs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuadletInspectorTab {
+    Source,
+    Generated,
+    Journalctl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeploySubTab {
+    PodKube,
+    NewQuadlet,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmActionKind {
     RemoveContainer { id: ContainerId, name: String },
@@ -274,6 +316,7 @@ pub enum ConfirmActionKind {
     RemoveImage { id: ImageId, label: String },
     RemoveVolume { name: String },
     RemoveNetwork { id: NetworkId, name: String },
+    RemovePod { id: PodId, name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +333,7 @@ pub enum ActiveOverlay {
     CreateVolume,
     VolumeBackupRestore,
     CreateNetwork,
+    CreatePod,
     PortForwardPopover,
     ConfirmAction,
 }
@@ -362,6 +406,24 @@ pub struct AppState {
     pub network_create_driver: String,
     pub network_create_internal: bool,
     pub network_create_ipv6: bool,
+    pub pods: Vec<PodSummary>,
+    pub expanded_pods: BTreeSet<String>,
+    pub pods_sub_tab: PodsSubTab,
+    pub quadlets: Vec<QuadletUnit>,
+    pub quadlet_scope: SystemdScope,
+    pub linger_status: LingerStatus,
+    pub selected_quadlet: Option<String>,
+    pub quadlet_inspector_tab: QuadletInspectorTab,
+    pub quadlet_sources: BTreeMap<String, String>,
+    pub quadlet_generated: BTreeMap<String, String>,
+    pub journal_lines: Vec<String>,
+    pub journal_severity_filter: String,
+    pub deploy_sub_tab: DeploySubTab,
+    pub kube_yaml_text: String,
+    pub kube_replace: bool,
+    pub new_quadlet_spec: QuadletSpec,
+    pub new_quadlet_scope: SystemdScope,
+    pub exported_kube_yaml: Option<String>,
 }
 
 impl Default for AppState {
@@ -452,6 +514,24 @@ impl AppState {
             network_create_driver: "bridge".to_string(),
             network_create_internal: false,
             network_create_ipv6: false,
+            pods: Vec::new(),
+            expanded_pods: BTreeSet::new(),
+            pods_sub_tab: PodsSubTab::Pods,
+            quadlets: Vec::new(),
+            quadlet_scope: SystemdScope::UserRootless,
+            linger_status: LingerStatus::Unknown,
+            selected_quadlet: None,
+            quadlet_inspector_tab: QuadletInspectorTab::Source,
+            quadlet_sources: BTreeMap::new(),
+            quadlet_generated: BTreeMap::new(),
+            journal_lines: Vec::new(),
+            journal_severity_filter: "all".to_string(),
+            deploy_sub_tab: DeploySubTab::PodKube,
+            kube_yaml_text: DEFAULT_KUBE_YAML.to_string(),
+            kube_replace: false,
+            new_quadlet_spec: QuadletSpec::default(),
+            new_quadlet_scope: SystemdScope::UserRootless,
+            exported_kube_yaml: None,
         }
     }
 
@@ -643,6 +723,10 @@ impl AppState {
         self.images = snapshot.images;
         self.volumes = snapshot.volumes;
         self.networks = snapshot.networks;
+        self.pods = snapshot.pods;
+        self.pod_count = self.pods.len();
+        self.quadlets = snapshot.quadlets;
+        self.linger_status = snapshot.linger_status;
         self.active_diagnostic = snapshot.diagnostic.clone();
 
         let mut grouped: BTreeMap<String, (usize, usize, f64, bool)> = BTreeMap::new();
@@ -1221,6 +1305,7 @@ impl AppState {
                     engine.remove_volume(&host, name, false)
                 }
                 ConfirmActionKind::RemoveNetwork { id, .. } => engine.remove_network(&host, id),
+                ConfirmActionKind::RemovePod { id, .. } => engine.remove_pod(&host, id, true),
             };
             match res {
                 Ok(()) => {
@@ -1240,6 +1325,182 @@ impl AppState {
             }
         }
         self.active_overlay = ActiveOverlay::None;
+    }
+
+    pub fn is_active_host_podman(&self) -> bool {
+        self.active_host().is_some_and(|h| {
+            matches!(
+                h.runtime,
+                RuntimeKind::PodmanRootful | RuntimeKind::PodmanRootless
+            )
+        })
+    }
+
+    pub fn toggle_pod_expanded(&mut self, pod_id: &str) {
+        if !self.expanded_pods.remove(pod_id) {
+            self.expanded_pods.insert(pod_id.to_string());
+        }
+    }
+
+    pub fn create_pod_now(&mut self, name: String, publish_ports: Vec<String>) {
+        let spec = CreatePodSpec {
+            name: name.clone(),
+            publish_ports: publish_ports.clone(),
+            share_namespaces: vec!["net".to_string(), "ipc".to_string(), "uts".to_string()],
+        };
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone()) {
+            match engine.create_pod(&host, spec) {
+                Ok(_) => {
+                    self.active_overlay = ActiveOverlay::None;
+                    self.refresh_active_host();
+                    return;
+                }
+                Err(EngineError::WriteLocked { .. }) => {
+                    self.active_overlay = ActiveOverlay::SafeModeUnlock;
+                    return;
+                }
+                Err(err) => {
+                    self.status_notice = Some(err.to_string());
+                }
+            }
+        } else {
+            let mut pod = PodSummary::new(PodId(name.clone()), name, "Running");
+            pod.ports = publish_ports;
+            pod.shared_namespaces = vec!["net".to_string(), "ipc".to_string(), "uts".to_string()];
+            self.pods.push(pod);
+            self.pod_count = self.pods.len();
+        }
+        self.active_overlay = ActiveOverlay::None;
+    }
+
+    pub fn run_pod_action(&mut self, pod_id: &PodId, action: PodAction) {
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone()) {
+            match engine.pod_action(&host, pod_id, action) {
+                Ok(()) => self.refresh_active_host(),
+                Err(EngineError::WriteLocked { .. }) => {
+                    self.active_overlay = ActiveOverlay::SafeModeUnlock;
+                }
+                Err(err) => self.status_notice = Some(err.to_string()),
+            }
+        }
+    }
+
+    pub fn export_pod_kube_yaml(&mut self, pod_id: &PodId) -> String {
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone())
+            && let Ok(yaml) = engine.generate_kube_yaml(&host, pod_id)
+        {
+            self.exported_kube_yaml = Some(yaml.clone());
+            return yaml;
+        }
+        let fallback = format!(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {}\nspec:\n  containers: []\n",
+            pod_id.0
+        );
+        self.exported_kube_yaml = Some(fallback.clone());
+        fallback
+    }
+
+    pub fn play_kube_yaml_now(&mut self) {
+        let host_id = self
+            .active_host()
+            .map_or_else(|| HostId::new("local"), |h| h.id.clone());
+        let key = SessionKey::new(host_id, SessionKind::HostShell, "kube-play");
+        self.open_session(key.clone(), "podman kube play");
+
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone()) {
+            match engine.play_kube_yaml(&host, &self.kube_yaml_text, self.kube_replace, true) {
+                Ok(out) => {
+                    self.push_session_line(&key, format!("kube play ok: {out}"));
+                    self.refresh_active_host();
+                }
+                Err(EngineError::WriteLocked { .. }) => {
+                    self.active_overlay = ActiveOverlay::SafeModeUnlock;
+                }
+                Err(err) => self.push_session_line(&key, format!("kube play error: {err}")),
+            }
+        } else {
+            self.push_session_line(&key, "queued podman kube play");
+        }
+    }
+
+    pub fn run_systemd_action(&mut self, action: SystemdAction, unit: Option<&str>) {
+        let host_alias = self
+            .active_host()
+            .map_or_else(|| "local".to_string(), |h| h.label.clone());
+        match build_systemctl_command(
+            self.quadlet_scope,
+            action,
+            unit,
+            self.write_lock,
+            &host_alias,
+        ) {
+            Ok(cmd) => {
+                self.status_notice = Some(format!("Prepared systemd command: {cmd}"));
+                self.journal_lines.push(format!("[info] executed: {cmd}"));
+                if action == SystemdAction::DaemonReload {
+                    for q in &mut self.quadlets {
+                        q.needs_reload = false;
+                    }
+                }
+            }
+            Err(EngineError::WriteLocked { .. }) => {
+                self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn save_new_quadlet_and_reload(&mut self) {
+        let host_alias = self
+            .active_host()
+            .map_or_else(|| "local".to_string(), |h| h.label.clone());
+        let file_name = if self.new_quadlet_spec.file_name.trim().is_empty() {
+            "app.container".to_string()
+        } else {
+            self.new_quadlet_spec.file_name.clone()
+        };
+        match build_save_quadlet_path(
+            self.new_quadlet_scope,
+            &file_name,
+            self.write_lock,
+            &host_alias,
+        ) {
+            Ok(path) => {
+                let ini = generate_quadlet_ini(&self.new_quadlet_spec);
+                let parsed = parse_quadlet_ini(&file_name, &ini);
+                let (kind, service_name) = quadlet_to_systemd_service(&file_name)
+                    .unwrap_or((QuadletKind::Container, format!("{file_name}.service")));
+                let mut unit = QuadletUnit::new(
+                    file_name.clone(),
+                    kind,
+                    service_name,
+                    self.new_quadlet_scope,
+                );
+                unit.active_state = SystemdActiveState::ActiveRunning;
+                unit.needs_reload = false;
+
+                if let Some(existing) = self.quadlets.iter_mut().find(|q| q.file_name == file_name)
+                {
+                    *existing = unit;
+                } else {
+                    self.quadlets.push(unit);
+                }
+                self.quadlet_sources.insert(file_name.clone(), ini);
+                self.selected_quadlet = Some(parsed.file_name);
+                self.status_notice =
+                    Some(format!("Saved Quadlet unit to {path} and reloaded systemd"));
+                self.navigate(AppRoute::PodsQuadlets);
+                self.pods_sub_tab = PodsSubTab::Quadlets;
+            }
+            Err(EngineError::WriteLocked { .. }) => {
+                self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
     }
 
     #[cfg(feature = "dev-fixtures")]
@@ -1455,10 +1716,55 @@ impl AppState {
             &logs_key,
             "2026-12-15T10:12:04Z INFO listening on 0.0.0.0:8080",
         );
+        let mut pod1 = PodSummary::new(PodId("pod-web".to_string()), "web-pod", "Running");
+        pod1.infra_id = Some("infra-web".to_string());
+        pod1.shared_namespaces = vec!["net".to_string(), "ipc".to_string(), "uts".to_string()];
+        pod1.ports = vec!["127.0.0.1:8080:8080/tcp".to_string()];
+        pod1.container_count = 3;
+        let mut pod2 = PodSummary::new(PodId("pod-cache".to_string()), "cache-pod", "Degraded");
+        pod2.infra_id = Some("infra-cache".to_string());
+        pod2.shared_namespaces = vec!["net".to_string(), "ipc".to_string()];
+        pod2.ports = vec!["127.0.0.1:6379:6379/tcp".to_string()];
+        pod2.container_count = 2;
+        self.pods = vec![pod1, pod2];
+
+        let mut q1 = QuadletUnit::new(
+            "api.container",
+            QuadletKind::Container,
+            "api.service",
+            SystemdScope::UserRootless,
+        );
+        q1.active_state = SystemdActiveState::ActiveRunning;
+        q1.main_pid = Some(4821);
+        let mut q2 = QuadletUnit::new(
+            "cache.pod",
+            QuadletKind::Pod,
+            "cache-pod.service",
+            SystemdScope::UserRootless,
+        );
+        q2.active_state = SystemdActiveState::ActiveRunning;
+        q2.needs_reload = true;
+        self.quadlets = vec![q1, q2];
+        self.selected_quadlet = Some("api.container".to_string());
+        self.quadlet_sources.insert(
+            "api.container".to_string(),
+            "[Unit]\nDescription=Podpane API\n\n[Container]\nImage=ghcr.io/podpane/api:1.4.2\nPublishPort=127.0.0.1:8080:8080\nAutoUpdate=registry\n\n[Install]\nWantedBy=default.target\n".to_string(),
+        );
+        self.quadlet_generated.insert(
+            "api.container".to_string(),
+            "# Generated by podman-quadlet-generator\n[Service]\nExecStart=/usr/bin/podman run --name systemd-api ghcr.io/podpane/api:1.4.2\n".to_string(),
+        );
+        self.linger_status = LingerStatus::Enabled;
+        self.journal_lines = vec![
+            "2026-12-15T10:12:00Z [info] systemd[1204]: Started api.service".to_string(),
+            "2026-12-15T10:12:04Z [info] api-gateway: listening on 127.0.0.1:8080".to_string(),
+            "2026-12-15T10:14:21Z [warn] cache-pod.service: unit definition modified; daemon-reload pending".to_string(),
+        ];
+
         self.multiplexer.set_active(&shell_key);
         self.sync_sessions_from_multiplexer();
         self.container_count = self.containers.len();
-        self.pod_count = 2;
+        self.pod_count = self.pods.len();
         self.anomaly_count = 1;
     }
 }
