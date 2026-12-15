@@ -4,14 +4,16 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, Window, px, size};
 use podpane_core::model::{
-    ContainerId, ContainerState, ContainerSummary, HostId, ImageId, ImageSummary, NetworkDriver,
-    NetworkId, NetworkSummary, VolumeSummary,
+    ContainerId, ContainerState, ContainerSummary, HostId, HostProfile, HostTransport, ImageId,
+    ImageSummary, NetworkDriver, NetworkId, NetworkSummary, PodId, PodSummary, QuadletKind,
+    QuadletUnit, RuntimeKind, SystemdScope, VolumeSummary,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_core::theme::PodpaneTheme;
 use podpane_engine::{SessionKey, SessionKind};
 use podpane_ui::state::{
-    ActiveOverlay, AppRoute, ContainerSortField, ContainerViewMode, SettingsTab,
+    ActiveOverlay, AppRoute, ContainerSortField, ContainerViewMode, DeploySubTab, PodsSubTab,
+    SettingsTab,
 };
 use podpane_ui::theme::PodpaneThemeExt;
 use podpane_ui::{AppRoot, apply_theme, bind_default_keys};
@@ -386,6 +388,93 @@ fn images_volumes_networks_routes_render_and_open_modals(cx: &mut TestAppContext
         assert_eq!(
             root.read(cx).state().read(cx).active_overlay,
             ActiveOverlay::None
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pods_view_shows_honest_empty_state_on_docker_and_full_tabs_on_podman(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let docker_host = HostProfile::new(
+            HostId::new("docker-local"),
+            "Docker Local",
+            RuntimeKind::Docker,
+            HostTransport::WindowsNamedPipe {
+                pipe_name: r"\\.\pipe\docker_engine".to_string(),
+            },
+        );
+        let podman_host = HostProfile::new(
+            HostId::new("podman-rootless"),
+            "Fedora Podman",
+            RuntimeKind::PodmanRootless,
+            HostTransport::WslDistro {
+                distro_name: "Fedora-41".to_string(),
+                socket_path: "/run/user/1000/podman/podman.sock".to_string(),
+            },
+        );
+
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.hosts = vec![docker_host.clone(), podman_host.clone()];
+                s.active_host_id = Some(docker_host.id.clone());
+                s.pods.push(PodSummary::new(
+                    PodId("pod-1".to_string()),
+                    "web-pod",
+                    "Running",
+                ));
+                s.quadlets.push(QuadletUnit::new(
+                    "api.container",
+                    QuadletKind::Container,
+                    "api.service",
+                    SystemdScope::UserRootless,
+                ));
+            });
+        });
+
+        window.render_frame(cx);
+        window.click("nav-pods-quadlets", cx);
+        let _ = window.find("pods-docker-empty");
+
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.select_host(podman_host.id.clone());
+            });
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).pods_sub_tab,
+            PodsSubTab::Pods
+        );
+
+        window.click("pods-tab-quadlets", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).pods_sub_tab,
+            PodsSubTab::Quadlets
+        );
+
+        window.click("quadlet-scope-system", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).quadlet_scope,
+            SystemdScope::SystemRootful
+        );
+
+        window.click("quadlet-new-unit", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_route,
+            AppRoute::Deploy
+        );
+        assert_eq!(
+            root.read(cx).state().read(cx).deploy_sub_tab,
+            DeploySubTab::NewQuadlet
+        );
+
+        window.click("deploy-tab-kube", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).deploy_sub_tab,
+            DeploySubTab::PodKube
         );
     })
     .unwrap();

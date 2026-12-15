@@ -7,16 +7,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use podpane_core::model::{
-    ContainerId, ContainerState, HostId, ImageId, NetworkId, RuntimeKind, WritableDiffKind,
+    ContainerId, ContainerState, HostId, ImageId, NetworkId, PodId, RuntimeKind, SystemdScope,
+    WritableDiffKind,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_engine::ssh::known_hosts::{
     HostKeyStatus, trust_and_save_host_key, verify_known_hosts_file, verify_known_hosts_str,
 };
 use podpane_engine::{
-    ContainerEngine, CreateNetworkSpec, EngineError, EnvEntry, GuardedEngine, HttpEngineClient,
-    LogOptions, SessionKey, SessionKind, SessionMultiplexer, diagnose_error,
-    reconstruct_run_command, ssh_port_forward_command,
+    ContainerEngine, CreateNetworkSpec, CreatePodSpec, EngineError, EnvEntry, GuardedEngine,
+    HttpEngineClient, LogOptions, PodAction, PodmanEngine, SessionKey, SessionKind,
+    SessionMultiplexer, SystemdAction, build_journalctl_command, build_save_quadlet_path,
+    build_systemctl_command, diagnose_error, reconstruct_run_command, ssh_port_forward_command,
 };
 use podpane_platform::wsl::WslProbeResult;
 use sha1::Sha1;
@@ -178,6 +180,37 @@ fn mock_http_payload(req_line: &str) -> (&'static str, &'static str, Vec<u8>) {
         || req_line.starts_with("POST /networks/net-custom-1/disconnect")
     {
         ("200 OK", "", Vec::new())
+    } else if req_line.starts_with("GET /v4.0.0/libpod/pods/json") {
+        let json = r#"[
+            {"Id": "pod-web", "Name": "web-pod", "Status": "Running", "InfraId": "infra-web", "Containers": [{"Id": "c1"}, {"Id": "c2"}]}
+        ]"#;
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            json.as_bytes().to_vec(),
+        )
+    } else if req_line.starts_with("POST /v4.0.0/libpod/pods/create") {
+        (
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            br#"{"Id":"pod-new-1"}"#.to_vec(),
+        )
+    } else if req_line.starts_with("POST /v4.0.0/libpod/pods/pod-new-1/")
+        || req_line.starts_with("DELETE /v4.0.0/libpod/pods/pod-new-1")
+    {
+        ("204 No Content", "", Vec::new())
+    } else if req_line.starts_with("GET /v4.0.0/libpod/generate/kube") {
+        (
+            "200 OK",
+            "Content-Type: text/yaml\r\n",
+            b"apiVersion: v1\nkind: Pod\nmetadata:\n  name: web-pod\n".to_vec(),
+        )
+    } else if req_line.starts_with("POST /v4.0.0/libpod/play/kube") {
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            br#"{"Pods":[{"ID":"pod-web"}]}"#.to_vec(),
+        )
     } else {
         ("404 Not Found", "", b"not found".to_vec())
     }
@@ -621,6 +654,95 @@ async fn phase4_crud_inspect_diff_and_cli_interop() {
         ssh_port_forward_command("deploy", "198.51.100.10", 22, 5432, 5432),
         "ssh -N -L 127.0.0.1:5432:127.0.0.1:5432 'deploy@198.51.100.10'"
     );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn phase5_podman_pods_kube_and_systemd_safe_mode() {
+    let (connector, requests, shutdown) = spawn_mock_engine_server();
+    let client = HttpEngineClient::new(connector, RuntimeKind::PodmanRootless);
+    let guarded = GuardedEngine::new(client, "prod-podman", WriteLockMode::ReadOnly);
+
+    let pods = guarded.list_pods().await.unwrap();
+    assert_eq!(pods.len(), 1);
+    assert_eq!(pods[0].name, "web-pod");
+    let kube = guarded
+        .generate_kube_yaml(&PodId("pod-web".to_string()))
+        .await
+        .unwrap();
+    assert!(kube.contains("kind: Pod"));
+
+    let baseline = requests.load(Ordering::SeqCst);
+    assert!(matches!(
+        guarded
+            .create_pod(CreatePodSpec {
+                name: "new-pod".to_string(),
+                publish_ports: vec![],
+                share_namespaces: vec!["net".to_string()],
+            })
+            .await
+            .unwrap_err(),
+        EngineError::WriteLocked { .. }
+    ));
+    assert!(matches!(
+        guarded
+            .play_kube_yaml("apiVersion: v1\nkind: Pod\n", false, true)
+            .await
+            .unwrap_err(),
+        EngineError::WriteLocked { .. }
+    ));
+    assert_eq!(requests.load(Ordering::SeqCst), baseline);
+
+    assert!(matches!(
+        build_systemctl_command(
+            SystemdScope::UserRootless,
+            SystemdAction::Start,
+            Some("api.service"),
+            WriteLockMode::ReadOnly,
+            "prod-podman",
+        )
+        .unwrap_err(),
+        EngineError::WriteLocked { .. }
+    ));
+    assert!(matches!(
+        build_save_quadlet_path(
+            SystemdScope::UserRootless,
+            "api.container",
+            WriteLockMode::ReadOnly,
+            "prod-podman",
+        )
+        .unwrap_err(),
+        EngineError::WriteLocked { .. }
+    ));
+
+    guarded.unlock_session();
+    let created = guarded
+        .create_pod(CreatePodSpec {
+            name: "new-pod".to_string(),
+            publish_ports: vec![],
+            share_namespaces: vec!["net".to_string()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(created, PodId("pod-new-1".to_string()));
+    guarded
+        .pod_action(&created, PodAction::Start)
+        .await
+        .unwrap();
+    guarded.remove_pod(&created, true).await.unwrap();
+
+    let cmd = build_systemctl_command(
+        SystemdScope::UserRootless,
+        SystemdAction::Start,
+        Some("api.service"),
+        WriteLockMode::UnlockedSession,
+        "prod-podman",
+    )
+    .unwrap();
+    assert_eq!(cmd, "systemctl --user start -- 'api.service'");
+    let jnl = build_journalctl_command(SystemdScope::SystemRootful, "web.service", 200).unwrap();
+    assert_eq!(jnl, "journalctl -u 'web.service' -n 200 -f -o short-iso");
 
     let _ = shutdown.send(());
 }
