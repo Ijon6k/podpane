@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug or crash in Podpane
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear summary of what happened and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Connect to host...
+        2. Open view...
+        3. Click...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (WSL2)
+        - Windows 10/11 (Native)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (Wayland)
+        - Linux (X11)
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Container Engine & Transport
+      options:
+        - Docker (Local / Named Pipe)
+        - Docker (WSL2)
+        - Podman (Rootless)
+        - Podman (Rootful / Machine)
+        - Remote SSH (Docker / Podman)
+        - OrbStack / Colima / Lima
+    validations:
+      required: true
+  - type: textarea
+    id: sysinfo
+    attributes:
+      label: System Info / Sanitized Crash Log
+      description: Paste output from Settings -> About & Updates -> Copy System Info (make sure no private hosts or tokens are included).
+      render: text

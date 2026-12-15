@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new capability or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow
+      description: Describe the container, Podman, WSL2, or SSH workflow this solves.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe the expected UI or engine behavior.
+    validations:
+      required: true
