@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    div, px,
+    TestSupportExt, div, px,
 };
 
 use crate::components::{IconButton, StatusDot, StatusTone};
@@ -82,6 +82,7 @@ pub fn render_inspector_drawer(
 
                             div()
                                 .id(format!("drawer-tab-{}", session.id))
+                                .test_support()
                                 .h(px(24.0))
                                 .px(px(8.0))
                                 .rounded(tokens.radius_control)
@@ -143,6 +144,75 @@ pub fn render_inspector_drawer(
                         }),
                 )
                 .child(div().flex_1())
+                .when_some(active_session, |bar, session| {
+                    if !matches!(
+                        session.kind,
+                        DrawerSessionKind::Logs | DrawerSessionKind::StackLogs
+                    ) {
+                        return bar;
+                    }
+                    let pause_id = session.id.clone();
+                    let follow_id = session.id.clone();
+                    let clear_id = session.id.clone();
+                    let pause_label = if session.paused { "Resume" } else { "Pause" };
+                    let follow_label = if session.follow { "Following" } else { "Follow" };
+                    bar.child(
+                        div()
+                            .id("drawer-log-pause")
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(tokens.radius_kbd)
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_secondary)
+                            .hover(|s| s.bg(tokens.bg_hover))
+                            .flex()
+                            .items_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, _| s.toggle_session_pause(&pause_id));
+                                cx.notify();
+                            }))
+                            .child(pause_label),
+                    )
+                    .child(
+                        div()
+                            .id("drawer-log-follow")
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(tokens.radius_kbd)
+                            .text_size(px(11.0))
+                            .text_color(if session.follow {
+                                tokens.accent_fg
+                            } else {
+                                tokens.text_secondary
+                            })
+                            .hover(|s| s.bg(tokens.bg_hover))
+                            .flex()
+                            .items_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state
+                                    .update(cx, |s, _| s.toggle_session_follow(&follow_id));
+                                cx.notify();
+                            }))
+                            .child(follow_label),
+                    )
+                    .child(
+                        div()
+                            .id("drawer-log-clear")
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(tokens.radius_kbd)
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_secondary)
+                            .hover(|s| s.bg(tokens.bg_hover))
+                            .flex()
+                            .items_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, _| s.clear_session_lines(&clear_id));
+                                cx.notify();
+                            }))
+                            .child("Clear"),
+                    )
+                })
                 .when(session_count > 0, |this| {
                     this.child(
                         div()
@@ -160,6 +230,7 @@ pub fn render_inspector_drawer(
                     .child(
                         div()
                             .id("drawer-close-all")
+                            .test_support()
                             .h(px(22.0))
                             .px(px(6.0))
                             .rounded(tokens.radius_kbd)
@@ -196,6 +267,71 @@ pub fn render_inspector_drawer(
                     .text_size(px(12.0))
                     .line_height(px(18.0))
                     .when_some(active_session, |body, session| {
+                        if session.kind == DrawerSessionKind::Env {
+                            let sid = session.id.clone();
+                            return body
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .children(session.env_rows.iter().map(|row| {
+                                    let sess_for_click = sid.clone();
+                                    let env_key = row.key.clone();
+                                    let eye_icon = if row.revealed {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    };
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(tokens.bg_control)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(180.0))
+                                                        .text_color(tokens.text_primary)
+                                                        .child(row.key.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(tokens.text_secondary)
+                                                        .child(row.display_value.clone()),
+                                                ),
+                                        )
+                                        .when(row.is_secret, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(format!("env-reveal-{}", row.key))
+                                                    .p(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(tokens.bg_hover))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.state.update(cx, |s, _| {
+                                                            s.toggle_env_reveal(
+                                                                &sess_for_click,
+                                                                &env_key,
+                                                            );
+                                                        });
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        eye_icon,
+                                                        px(12.0),
+                                                        tokens.text_muted,
+                                                    )),
+                                            )
+                                        })
+                                }));
+                        }
                         body.flex()
                             .flex_col()
                             .gap(px(2.0))

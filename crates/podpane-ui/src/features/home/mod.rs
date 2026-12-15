@@ -20,7 +20,7 @@ pub fn render_home(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) ->
             HostStatus::SocketInactive | HostStatus::Stopped | HostStatus::Error(_)
         )
     {
-        return render_socket_doctor_home(host, cx);
+        return render_socket_doctor_home(state, host, cx);
     }
 
     if state.stacks.is_empty() && state.container_count == 0 {
@@ -349,6 +349,7 @@ fn render_stats_row(state: &AppState, cx: &Context<crate::shell::AppRoot>) -> im
 }
 
 fn render_socket_doctor_home(
+    state: &AppState,
     host: &podpane_core::model::HostProfile,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> AnyElement {
@@ -430,7 +431,20 @@ fn render_socket_doctor_home(
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(fix_for_copy.clone()));
                         }),
-                ),
+                )
+                .when(state.active_diagnostic.is_some(), |banner| {
+                    banner.child(
+                        PaneButton::new("doctor-view-details", "View Details")
+                            .secondary()
+                            .compact_height()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, _| {
+                                    s.active_overlay = ActiveOverlay::EngineError;
+                                });
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
         .child(
             EmptyState::new(
@@ -444,7 +458,7 @@ fn render_socket_doctor_home(
                     .icon(IconName::RotateCw)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |s, _| {
-                            s.hosts = podpane_platform::discovery::discover_local_hosts();
+                            s.refresh_active_host();
                         });
                         cx.notify();
                     })),

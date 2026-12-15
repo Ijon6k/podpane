@@ -228,16 +228,29 @@ fn render_host_group(
                             .hover(|s| s.bg(tokens.bg_hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                let res = if is_stopped {
-                                    podpane_platform::wsl::start_distro(&distro_for_click)
-                                } else {
-                                    podpane_platform::wsl::stop_distro(&distro_for_click)
-                                };
                                 this.state.update(cx, |s, _| {
-                                    s.hosts = podpane_platform::discovery::discover_local_hosts();
-                                    if let Err(err) = res {
-                                        s.status_notice = Some(err.to_string());
+                                    if let Some(engine) = &s.engine {
+                                        let res = if is_stopped {
+                                            engine.start_wsl_distro(&distro_for_click)
+                                        } else {
+                                            engine.stop_wsl_distro(&distro_for_click)
+                                        };
+                                        if let Err(diag) = res {
+                                            s.active_diagnostic = Some(*diag);
+                                            s.active_overlay = ActiveOverlay::EngineError;
+                                        }
                                     }
+                                    let remote_hosts: Vec<_> = s
+                                        .hosts
+                                        .iter()
+                                        .filter(|h| h.is_remote_ssh())
+                                        .cloned()
+                                        .collect();
+                                    let mut refreshed =
+                                        podpane_platform::discovery::discover_local_hosts();
+                                    refreshed.extend(remote_hosts);
+                                    s.hosts = refreshed;
+                                    s.refresh_active_host();
                                 });
                                 cx.notify();
                             }))

@@ -13,6 +13,7 @@ dev-fixtures = []
 [dependencies]
 podpane-core.workspace = true
 podpane-platform.workspace = true
+podpane-engine.workspace = true
 gpui-kit.workspace = true
 
 [dev-dependencies]

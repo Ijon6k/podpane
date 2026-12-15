@@ -1,6 +1,8 @@
 pub mod activity;
 pub mod command_palette;
 pub mod connect_host;
+pub mod engine_error;
+pub mod host_key_trust;
 pub mod host_switcher;
 pub mod safe_mode;
 
@@ -50,6 +52,8 @@ pub fn render_active_overlay(
         ActiveOverlay::ConnectHost => connect_host::render_connect_host(state, inputs, cx),
         ActiveOverlay::SafeModeUnlock => safe_mode::render_safe_mode_unlock(state, cx),
         ActiveOverlay::Activity => activity::render_activity_popover(state, cx),
+        ActiveOverlay::EngineError => engine_error::render_engine_error_modal(state, cx),
+        ActiveOverlay::HostKeyTrust => host_key_trust::render_host_key_trust_modal(state, cx),
     };
 
     Some(

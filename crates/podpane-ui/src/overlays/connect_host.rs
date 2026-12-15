@@ -224,6 +224,49 @@ pub fn render_connect_host(
                                     cx.notify();
                                 })),
                         )
+                        .when(state.connect_mode == ConnectHostMode::RemoteSsh, |footer| {
+                            footer.child(
+                                PaneButton::new("connect-host-test", "Test Connection")
+                                    .secondary()
+                                    .icon(IconName::ShieldCheck)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let alias =
+                                            this.ssh_alias_input.read(cx).value().trim().to_string();
+                                        let hostname =
+                                            this.ssh_host_input.read(cx).value().trim().to_string();
+                                        let port = this
+                                            .ssh_port_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u16>()
+                                            .unwrap_or(22);
+                                        let user =
+                                            this.ssh_user_input.read(cx).value().trim().to_string();
+                                        if !hostname.is_empty() {
+                                            let final_alias = if alias.is_empty() {
+                                                hostname.clone()
+                                            } else {
+                                                alias
+                                            };
+                                            let final_user = if user.is_empty() {
+                                                "root".to_string()
+                                            } else {
+                                                user
+                                            };
+                                            this.state.update(cx, |s, _| {
+                                                s.test_ssh_host(
+                                                    final_alias,
+                                                    hostname,
+                                                    port,
+                                                    final_user,
+                                                );
+                                            });
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             PaneButton::new("connect-host-save", "Add Host")
                                 .primary()
