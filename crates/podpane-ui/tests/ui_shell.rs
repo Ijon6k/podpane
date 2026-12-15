@@ -3,8 +3,10 @@
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, Window, px, size};
+use podpane_core::model::HostId;
 use podpane_core::safety::WriteLockMode;
 use podpane_core::theme::PodpaneTheme;
+use podpane_engine::{SessionKey, SessionKind};
 use podpane_ui::state::{ActiveOverlay, AppRoute, SettingsTab};
 use podpane_ui::theme::PodpaneThemeExt;
 use podpane_ui::{AppRoot, apply_theme, bind_default_keys};
@@ -148,6 +150,50 @@ fn safe_mode_unlocks_on_remote_ssh_host(cx: &mut TestAppContext) {
             root.read(cx).state().read(cx).active_overlay,
             ActiveOverlay::None
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pty_sessions_persist_across_route_navigation(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let host_id = HostId::new("local");
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.open_session(
+                    SessionKey::new(host_id.clone(), SessionKind::ContainerShell, "web"),
+                    "web (sh)",
+                );
+                s.open_session(
+                    SessionKey::new(host_id.clone(), SessionKind::ContainerLogs, "web"),
+                    "Logs · web",
+                );
+                s.open_session(
+                    SessionKey::new(host_id, SessionKind::HostShell, "host"),
+                    "Host Shell",
+                );
+            });
+        });
+
+        window.render_frame(cx);
+        assert_eq!(root.read(cx).state().read(cx).sessions.len(), 3);
+
+        for route in [
+            AppRoute::Containers,
+            AppRoute::Images,
+            AppRoute::Monitoring,
+            AppRoute::Home,
+        ] {
+            window.click(format!("nav-{}", route.id_slug()), cx);
+            assert_eq!(root.read(cx).state().read(cx).sessions.len(), 3);
+        }
+        window.click("titlebar-settings-btn", cx);
+        assert_eq!(root.read(cx).state().read(cx).sessions.len(), 3);
+
+        window.click("drawer-close-all", cx);
+        assert_eq!(root.read(cx).state().read(cx).sessions.len(), 0);
     })
     .unwrap();
 }

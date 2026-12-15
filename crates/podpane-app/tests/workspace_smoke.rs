@@ -21,6 +21,7 @@ fn workspace_crates_link_and_resolve() {
 
     let engine_err = EngineError::WriteLocked {
         host_alias: "prod".to_string(),
+        operation: "stop container",
     };
     assert!(engine_err.to_string().contains("prod"));
 
