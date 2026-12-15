@@ -38,7 +38,7 @@ impl<C: StreamConnector> HttpEngineClient<C> {
         &self.connector
     }
 
-    async fn send_request(
+    pub(crate) async fn send_request(
         &self,
         method: Method,
         path: &str,
@@ -103,7 +103,7 @@ impl<C: StreamConnector> HttpEngineClient<C> {
         Ok((status, headers, collected))
     }
 
-    async fn get_json(&self, path: &str) -> Result<Value, EngineError> {
+    pub(crate) async fn get_json(&self, path: &str) -> Result<Value, EngineError> {
         let (_, _, bytes) = self.send_request(Method::GET, path, None).await?;
         if bytes.is_empty() {
             return Ok(Value::Null);
@@ -111,12 +111,16 @@ impl<C: StreamConnector> HttpEngineClient<C> {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    async fn post_json_empty(&self, path: &str) -> Result<(), EngineError> {
+    pub(crate) async fn post_json_empty(&self, path: &str) -> Result<(), EngineError> {
         let _ = self.send_request(Method::POST, path, None).await?;
         Ok(())
     }
 
-    async fn post_json_body(&self, path: &str, payload: Value) -> Result<Value, EngineError> {
+    pub(crate) async fn post_json_body(
+        &self,
+        path: &str,
+        payload: Value,
+    ) -> Result<Value, EngineError> {
         let raw = Bytes::from(serde_json::to_vec(&payload)?);
         let (_, _, bytes) = self.send_request(Method::POST, path, Some(raw)).await?;
         if bytes.is_empty() {
@@ -1127,7 +1131,7 @@ fn parse_disk_usage(val: &Value) -> StorageBreakdown {
     breakdown
 }
 
-fn url_encode_segment(segment: &str) -> String {
+pub(crate) fn url_encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         match byte {

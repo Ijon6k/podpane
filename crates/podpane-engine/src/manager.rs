@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use podpane_core::model::{
     ContainerId, ContainerInspect, ContainerSummary, DiagnosticError, HostId, HostProfile,
     HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect, ImageLayer, ImageSummary,
-    NetworkId, NetworkSummary, RuntimeKind, VolumeSummary, WritableDiffEntry,
+    LingerStatus, NetworkId, NetworkSummary, PodId, PodSummary, QuadletUnit, RuntimeKind,
+    VolumeSummary, WritableDiffEntry,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_platform::keyring::{CredentialStore, NativeKeyringStore};
@@ -16,6 +17,7 @@ use crate::client::{ContainerEngine, CreateNetworkSpec, GuardedEngine, LogOption
 use crate::doctor::diagnose_error;
 use crate::error::EngineError;
 use crate::http_engine::HttpEngineClient;
+use crate::podman::{CreatePodSpec, PodAction, PodmanEngine};
 use crate::pty::SessionMultiplexer;
 use crate::ssh::known_hosts::{default_known_hosts_path, trust_and_save_host_key};
 use crate::ssh::session::{SshConnectConfig, SshJumpTarget, SshSession};
@@ -32,9 +34,15 @@ pub struct HostSnapshot {
     pub images: Vec<ImageSummary>,
     pub volumes: Vec<VolumeSummary>,
     pub networks: Vec<NetworkSummary>,
+    pub pods: Vec<PodSummary>,
+    pub quadlets: Vec<QuadletUnit>,
+    pub linger_status: LingerStatus,
     pub telemetry: HostTelemetry,
     pub diagnostic: Option<DiagnosticError>,
 }
+
+pub trait EngineBackend: ContainerEngine + PodmanEngine {}
+impl<T: ContainerEngine + PodmanEngine> EngineBackend for T {}
 
 #[derive(Debug, Clone)]
 pub struct HostKeyPromptInfo {
@@ -148,7 +156,7 @@ impl EngineManager {
 
     pub fn run_engine_op<T, F, Fut>(&self, profile: &HostProfile, op: F) -> Result<T, EngineError>
     where
-        F: FnOnce(Arc<dyn ContainerEngine>) -> Fut + Send,
+        F: FnOnce(Arc<dyn EngineBackend>) -> Fut + Send,
         Fut: std::future::Future<Output = Result<T, EngineError>> + Send,
         T: Send,
     {
@@ -157,6 +165,65 @@ impl EngineManager {
         self.runtime.block_on(async move {
             let engine = self.build_guarded_engine(&profile, lock).await?;
             op(engine).await
+        })
+    }
+
+    pub fn create_pod(
+        &self,
+        profile: &HostProfile,
+        spec: CreatePodSpec,
+    ) -> Result<PodId, EngineError> {
+        self.run_engine_op(profile, move |e| async move { e.create_pod(spec).await })
+    }
+
+    pub fn pod_action(
+        &self,
+        profile: &HostProfile,
+        id: &PodId,
+        action: PodAction,
+    ) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.pod_action(&id, action).await },
+        )
+    }
+
+    pub fn remove_pod(
+        &self,
+        profile: &HostProfile,
+        id: &PodId,
+        force: bool,
+    ) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.remove_pod(&id, force).await },
+        )
+    }
+
+    pub fn generate_kube_yaml(
+        &self,
+        profile: &HostProfile,
+        id: &PodId,
+    ) -> Result<String, EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.generate_kube_yaml(&id).await },
+        )
+    }
+
+    pub fn play_kube_yaml(
+        &self,
+        profile: &HostProfile,
+        yaml: &str,
+        replace: bool,
+        start: bool,
+    ) -> Result<String, EngineError> {
+        let yaml = yaml.to_string();
+        self.run_engine_op(profile, move |e| async move {
+            e.play_kube_yaml(&yaml, replace, start).await
         })
     }
 
@@ -420,6 +487,9 @@ impl EngineManager {
                     images: Vec::new(),
                     volumes: Vec::new(),
                     networks: Vec::new(),
+                    pods: Vec::new(),
+                    quadlets: Vec::new(),
+                    linger_status: LingerStatus::Unknown,
                     telemetry: HostTelemetry::default(),
                     diagnostic: Some(diag),
                 };
@@ -432,6 +502,14 @@ impl EngineManager {
                 let images = engine.list_images().await.unwrap_or_default();
                 let volumes = engine.list_volumes().await.unwrap_or_default();
                 let networks = engine.list_networks().await.unwrap_or_default();
+                let pods = if matches!(
+                    ping.runtime,
+                    RuntimeKind::PodmanRootful | RuntimeKind::PodmanRootless
+                ) {
+                    engine.list_pods().await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let mut telemetry = HostTelemetry::default();
                 telemetry.cpu_percent = containers.iter().map(|c| c.cpu_percent).sum();
                 telemetry.memory_used_bytes = containers.iter().map(|c| c.memory_bytes).sum();
@@ -447,6 +525,9 @@ impl EngineManager {
                     images,
                     volumes,
                     networks,
+                    pods,
+                    quadlets: Vec::new(),
+                    linger_status: LingerStatus::Unknown,
                     telemetry,
                     diagnostic: None,
                 }
@@ -473,6 +554,9 @@ impl EngineManager {
                     images: Vec::new(),
                     volumes: Vec::new(),
                     networks: Vec::new(),
+                    pods: Vec::new(),
+                    quadlets: Vec::new(),
+                    linger_status: LingerStatus::Unknown,
                     telemetry: HostTelemetry::default(),
                     diagnostic: Some(diag),
                 }
@@ -484,7 +568,7 @@ impl EngineManager {
         &self,
         profile: &HostProfile,
         lock: Arc<RwLock<WriteLockMode>>,
-    ) -> Result<Arc<dyn ContainerEngine>, EngineError> {
+    ) -> Result<Arc<dyn EngineBackend>, EngineError> {
         match &profile.transport {
             #[cfg(unix)]
             HostTransport::LocalUnixSocket { path } => {
