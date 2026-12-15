@@ -1,8 +1,9 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    TestSupportExt, div, px,
+    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::components::{IconButton, StatusDot, StatusTone};
@@ -12,14 +13,19 @@ use crate::theme::PodpaneThemeExt;
 
 pub fn render_inspector_drawer(
     state: &AppState,
+    window: &Window,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> impl IntoElement {
     let tokens = &cx.podpane_theme().tokens;
     let expanded = state.drawer_expanded;
-    let height = if expanded {
-        px(state.drawer_height.clamp(140.0, 480.0))
-    } else {
+    let viewport_h = f32::from(window.viewport_size().height);
+    let max_h = (viewport_h - 120.0).max(260.0);
+    let height = if !expanded {
         px(36.0)
+    } else if state.drawer_maximized {
+        px(max_h)
+    } else {
+        px(state.drawer_height.clamp(140.0, max_h))
     };
 
     let active_session = state
@@ -34,9 +40,20 @@ pub fn render_inspector_drawer(
     } else {
         IconName::ChevronUp
     };
+    let max_icon = if state.drawer_maximized {
+        IconName::Minimize2
+    } else {
+        IconName::Maximize2
+    };
+    let handle_line_color = if state.drawer_resizing {
+        tokens.accent_default
+    } else {
+        tokens.line_strong
+    };
 
     div()
         .id("inspector-drawer")
+        .test_support()
         .w_full()
         .h(height)
         .bg(tokens.bg_shell)
@@ -47,7 +64,53 @@ pub fn render_inspector_drawer(
         .flex_shrink_0()
         .child(
             div()
-                .h(px(36.0))
+                .id("drawer-resize-handle")
+                .test_support()
+                .h(px(6.0))
+                .w_full()
+                .cursor_row_resize()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(tokens.bg_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        let click_y = f32::from(event.position.y);
+                        if event.click_count >= 2 {
+                            this.state.update(cx, |s, _| {
+                                s.drawer_resizing = false;
+                                s.toggle_drawer_maximized();
+                            });
+                        } else {
+                            this.state.update(cx, |s, _| {
+                                s.drawer_resizing = true;
+                                s.drawer_drag_start_y = click_y;
+                                s.drawer_drag_start_height = if s.drawer_expanded {
+                                    if s.drawer_maximized {
+                                        max_h
+                                    } else {
+                                        s.drawer_height
+                                    }
+                                } else {
+                                    36.0
+                                };
+                            });
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .h(px(2.0))
+                        .rounded(px(2.0))
+                        .bg(handle_line_color),
+                ),
+        )
+        .child(
+            div()
+                .h(px(30.0))
                 .w_full()
                 .px(px(12.0))
                 .border_b_1()
@@ -248,6 +311,14 @@ pub fn render_inspector_drawer(
                     )
                 })
                 .child(
+                    IconButton::new("drawer-maximize-btn", max_icon).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.state.update(cx, |s, _| s.toggle_drawer_maximized());
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
                     IconButton::new("drawer-toggle-btn", toggle_icon).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.state.update(cx, |s, _| s.toggle_drawer());
@@ -259,9 +330,12 @@ pub fn render_inspector_drawer(
         .when(expanded, |this| {
             this.child(
                 div()
+                    .id("drawer-scroll-body")
                     .flex_1()
+                    .min_h_0()
                     .w_full()
                     .bg(tokens.bg_inset)
+                    .overflow_y_scrollbar()
                     .p(px(12.0))
                     .font_family("JetBrains Mono")
                     .text_size(px(12.0))
