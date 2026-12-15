@@ -4,6 +4,7 @@ pub mod cli_import;
 pub mod diagnostics;
 pub mod error;
 pub mod model;
+pub mod quadlet;
 pub mod safety;
 pub mod theme;
 
