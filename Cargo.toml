@@ -1,14 +1,49 @@
-[package]
-name = "containo"
-version = "2.0.0"
-edition = "2021"
+[workspace]
+resolver = "2"
+members = [
+    "crates/podpane-core",
+    "crates/podpane-platform",
+    "crates/podpane-engine",
+    "crates/podpane-ui",
+    "crates/podpane-app",
+]
 
-[dependencies]
-# Satu dependency: membawa GPUI (snapshot gpui-pre), platform backend native,
-# gpui-base, gpui-component (styled), dan default icon assets.
-gpui-kit = "0.13.0"
-# Parsing output JSON dari podman/docker & settings.
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# Statistik host (CPU/RAM/disk) di dalam proses, tanpa spawn PowerShell.
-sysinfo = "0.40"
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+repository = "https://github.com/podpane/podpane"
+
+[workspace.dependencies]
+podpane-core = { path = "crates/podpane-core" }
+podpane-platform = { path = "crates/podpane-platform" }
+podpane-engine = { path = "crates/podpane-engine" }
+podpane-ui = { path = "crates/podpane-ui" }
+
+gpui-kit = "1.0.0"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+directories = "6"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+redundant_clone = "warn"
+large_enum_variant = "warn"
+needless_collect = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

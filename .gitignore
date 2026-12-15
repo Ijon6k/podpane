@@ -1,8 +1,16 @@
-# Hasil build
+# Build artifacts
 /target
-
-# Binary hasil build yang dikumpulkan manual
 /dist
 
-# Installer sementara
-/.setup
+# Logs and local crash dumps
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor scratch files
+.vscode/
+.idea/
+*.swp
