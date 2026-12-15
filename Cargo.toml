@@ -33,6 +33,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 directories = "6"
 
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "process", "sync", "time", "macros"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
+russh = { version = "0.54", default-features = false, features = ["flate2", "ring", "rsa", "async-trait"] }
+russh-sftp = "2"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

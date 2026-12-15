@@ -18,6 +18,22 @@ pub struct WslProbeResult {
     pub podman_socket_path: Option<String>,
 }
 
+impl WslProbeResult {
+    pub fn new(
+        distro: impl Into<String>,
+        systemd_enabled: bool,
+        docker_socket_ready: bool,
+        podman_socket_path: Option<String>,
+    ) -> Self {
+        Self {
+            distro: distro.into(),
+            systemd_enabled,
+            docker_socket_ready,
+            podman_socket_path,
+        }
+    }
+}
+
 pub fn list_distros() -> Result<Vec<WslDistroInfo>, PlatformError> {
     #[cfg(target_os = "windows")]
     {
