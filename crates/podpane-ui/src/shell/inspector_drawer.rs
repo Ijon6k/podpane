@@ -1,0 +1,251 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, px,
+};
+
+use crate::components::{IconButton, StatusDot, StatusTone};
+use crate::icons::lucide_icon;
+use crate::state::{AppState, DrawerSessionKind};
+use crate::theme::PodpaneThemeExt;
+
+pub fn render_inspector_drawer(
+    state: &AppState,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> impl IntoElement {
+    let tokens = &cx.podpane_theme().tokens;
+    let expanded = state.drawer_expanded;
+    let height = if expanded {
+        px(state.drawer_height.clamp(140.0, 480.0))
+    } else {
+        px(36.0)
+    };
+
+    let active_session = state
+        .active_session_id
+        .as_deref()
+        .and_then(|id| state.sessions.iter().find(|s| s.id == id))
+        .or_else(|| state.sessions.first());
+
+    let session_count = state.sessions.len();
+    let toggle_icon = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronUp
+    };
+
+    div()
+        .id("inspector-drawer")
+        .w_full()
+        .h(height)
+        .bg(tokens.bg_shell)
+        .border_t_1()
+        .border_color(tokens.line_hairline)
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .child(
+            div()
+                .h(px(36.0))
+                .w_full()
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(tokens.line_hairline)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(state.sessions.iter().map(|session| {
+                            let is_active = active_session.is_some_and(|a| a.id == session.id);
+                            let sid = session.id.clone();
+                            let close_id = session.id.clone();
+                            let tab_bg = if is_active {
+                                tokens.bg_selected
+                            } else {
+                                tokens.bg_control
+                            };
+                            let tab_border = if is_active {
+                                tokens.line_strong
+                            } else {
+                                tokens.line_hairline
+                            };
+                            let tab_fg = if is_active {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            };
+
+                            div()
+                                .id(format!("drawer-tab-{}", session.id))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(tokens.radius_control)
+                                .bg(tab_bg)
+                                .border_1()
+                                .border_color(tab_border)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |s, _| {
+                                        s.active_session_id = Some(sid.clone());
+                                        s.drawer_expanded = true;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(session_badge(session.kind, tokens.text_secondary))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(tab_fg)
+                                        .child(session.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("close-tab-{}", session.id))
+                                        .p(px(2.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(tokens.bg_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.state.update(cx, |s, _| {
+                                                s.close_session(&close_id);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(IconName::X, px(11.0), tokens.text_muted)),
+                                )
+                        }))
+                        .when(session_count == 0, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(lucide_icon(
+                                        IconName::Terminal,
+                                        px(14.0),
+                                        tokens.text_muted,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(tokens.text_muted)
+                                            .child("Terminal & Logs"),
+                                    ),
+                            )
+                        }),
+                )
+                .child(div().flex_1())
+                .when(session_count > 0, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_muted)
+                            .child(format!(
+                                "{session_count} active {} · persistent across views",
+                                if session_count == 1 {
+                                    "session"
+                                } else {
+                                    "sessions"
+                                }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("drawer-close-all")
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(tokens.radius_kbd)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(tokens.text_secondary)
+                            .hover(|s| s.bg(tokens.bg_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, _| s.close_all_sessions());
+                                cx.notify();
+                            }))
+                            .child("Close all"),
+                    )
+                })
+                .child(
+                    IconButton::new("drawer-toggle-btn", toggle_icon).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.state.update(cx, |s, _| s.toggle_drawer());
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+        .when(expanded, |this| {
+            this.child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .bg(tokens.bg_inset)
+                    .p(px(12.0))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .when_some(active_session, |body, session| {
+                        body.flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(session.lines.iter().map(|line| {
+                                div().text_color(tokens.text_secondary).child(line.clone())
+                            }))
+                    })
+                    .when(active_session.is_none(), |body| {
+                        body.flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family("Plus Jakarta Sans")
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(tokens.text_secondary)
+                                    .child("No active terminal sessions"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Plus Jakarta Sans")
+                                    .text_size(px(12.0))
+                                    .text_color(tokens.text_muted)
+                                    .child(
+                                        "Open a container shell, log stream, or host SSH terminal to inspect output here.",
+                                    ),
+                            )
+                    }),
+            )
+        })
+}
+
+fn session_badge(kind: DrawerSessionKind, color: gpui_kit::Hsla) -> gpui_kit::AnyElement {
+    use gpui_kit::IntoElement as _;
+    match kind {
+        DrawerSessionKind::Terminal => StatusDot::new(StatusTone::Green)
+            .size(px(5.0))
+            .into_any_element(),
+        DrawerSessionKind::Logs => {
+            lucide_icon(IconName::ScrollText, px(13.0), color).into_any_element()
+        }
+        DrawerSessionKind::Env => lucide_icon(IconName::Key, px(13.0), color).into_any_element(),
+        DrawerSessionKind::StackLogs => {
+            lucide_icon(IconName::Layers, px(13.0), color).into_any_element()
+        }
+        DrawerSessionKind::HostShell => {
+            lucide_icon(IconName::Server, px(13.0), color).into_any_element()
+        }
+    }
+}

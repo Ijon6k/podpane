@@ -9,6 +9,7 @@ repository.workspace = true
 [features]
 default = []
 driver = ["gpui-kit/driver"]
+dev-fixtures = ["podpane-ui/dev-fixtures"]
 
 [dependencies]
 podpane-core.workspace = true

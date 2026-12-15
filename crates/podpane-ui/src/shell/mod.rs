@@ -1,0 +1,276 @@
+pub mod inspector_drawer;
+pub mod sidebar;
+pub mod title_bar;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, Styled, Window, div, px,
+};
+use podpane_core::safety::WriteLockMode;
+
+use crate::components::{PaneButton, WriteLockPill};
+use crate::features::{home::render_home, placeholder::render_route_placeholder};
+use crate::overlays::{OverlayInputs, render_active_overlay};
+use crate::state::{ActiveOverlay, AppRoute, AppState, SettingsTab};
+use crate::theme::{PodpaneThemeExt, cycle_theme};
+use crate::{
+    CloseOverlay, OpenCommandPalette, OpenSettings, ToggleDrawer, ToggleSidebar, ToggleTheme,
+};
+
+pub struct AppRoot {
+    pub state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    pub command_input: Entity<InputState>,
+    pub ssh_alias_input: Entity<InputState>,
+    pub ssh_host_input: Entity<InputState>,
+    pub ssh_port_input: Entity<InputState>,
+    pub ssh_user_input: Entity<InputState>,
+}
+
+impl std::fmt::Debug for AppRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppRoot").finish_non_exhaustive()
+    }
+}
+
+impl AppRoot {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = cx.new(|_| AppState::new());
+        let command_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search or jump..."));
+        let ssh_alias_input = cx.new(|cx| InputState::new(window, cx).placeholder("my-vps-01"));
+        let ssh_host_input = cx.new(|cx| InputState::new(window, cx).placeholder("172.104.92.18"));
+        let ssh_port_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("22");
+            input.set_value("22", window, cx);
+            input
+        });
+        let ssh_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
+
+        Self {
+            state,
+            focus_handle: cx.focus_handle(),
+            command_input,
+            ssh_alias_input,
+            ssh_host_input,
+            ssh_port_input,
+            ssh_user_input,
+        }
+    }
+
+    pub fn state(&self) -> &Entity<AppState> {
+        &self.state
+    }
+}
+
+impl Focusable for AppRoot {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for AppRoot {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state_snapshot = self.state.read(cx).clone();
+        let theme_state = cx.podpane_theme();
+        let tokens = theme_state.tokens.clone();
+        let window_bg = theme_state.window_background();
+        let is_remote_ssh = state_snapshot
+            .active_host()
+            .is_some_and(podpane_core::model::HostProfile::is_remote_ssh);
+
+        let body_content = match state_snapshot.active_route {
+            AppRoute::Home => render_home(&state_snapshot, cx),
+            other => render_route_placeholder(other, &state_snapshot, cx),
+        };
+
+        let is_topology = state_snapshot.active_route == AppRoute::Topology;
+        let title_bar = title_bar::render_window_title_bar(&state_snapshot, cx).into_any_element();
+        let sidebar = sidebar::render_sidebar(&state_snapshot, cx).into_any_element();
+        let drawer =
+            inspector_drawer::render_inspector_drawer(&state_snapshot, cx).into_any_element();
+        let overlay_inputs = OverlayInputs {
+            command_input: self.command_input.clone(),
+            ssh_alias_input: self.ssh_alias_input.clone(),
+            ssh_host_input: self.ssh_host_input.clone(),
+            ssh_port_input: self.ssh_port_input.clone(),
+            ssh_user_input: self.ssh_user_input.clone(),
+        };
+        let overlay = render_active_overlay(&state_snapshot, &overlay_inputs, cx);
+
+        let on_toggle_sidebar = cx.listener(|this, _: &ToggleSidebar, _, cx| {
+            this.state.update(cx, |s, _| s.toggle_sidebar());
+            cx.notify();
+        });
+        let on_open_palette = cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+            let will_open = this.state.read(cx).active_overlay != ActiveOverlay::CommandPalette;
+            this.state.update(cx, |s, _| {
+                s.active_overlay = if will_open {
+                    ActiveOverlay::CommandPalette
+                } else {
+                    ActiveOverlay::None
+                };
+            });
+            if will_open {
+                this.command_input.update(cx, |i, cx| {
+                    i.set_value("", window, cx);
+                    i.focus(window, cx);
+                });
+            }
+            cx.notify();
+        });
+        let on_toggle_theme = cx.listener(|_, _: &ToggleTheme, window, cx| {
+            cycle_theme(window, cx);
+            cx.notify();
+        });
+        let on_open_settings = cx.listener(|this, _: &OpenSettings, _, cx| {
+            this.state.update(cx, |s, _| {
+                s.navigate(AppRoute::Settings(SettingsTab::Appearance))
+            });
+            cx.notify();
+        });
+        let on_toggle_drawer = cx.listener(|this, _: &ToggleDrawer, _, cx| {
+            this.state.update(cx, |s, _| s.toggle_drawer());
+            cx.notify();
+        });
+        let on_close_overlay = cx.listener(|this, _: &CloseOverlay, window, cx| {
+            if this.state.read(cx).active_overlay != ActiveOverlay::None {
+                this.state.update(cx, |s, _| s.close_overlay());
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+        });
+        let on_write_lock_click = cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |s, _| {
+                if s.write_lock == WriteLockMode::ReadOnly {
+                    s.active_overlay = ActiveOverlay::SafeModeUnlock;
+                } else {
+                    s.lock_safe_mode();
+                }
+            });
+            cx.notify();
+        });
+        let on_deploy_click = cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |s, _| {
+                s.navigate(AppRoute::Deploy);
+            });
+            cx.notify();
+        });
+
+        div()
+            .id("app-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .relative()
+            .bg(window_bg)
+            .font_family("Plus Jakarta Sans")
+            .text_color(tokens.text_primary)
+            .on_action(on_toggle_sidebar)
+            .on_action(on_open_palette)
+            .on_action(on_toggle_theme)
+            .on_action(on_open_settings)
+            .on_action(on_toggle_drawer)
+            .on_action(on_close_overlay)
+            .flex()
+            .flex_col()
+            .child(title_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .pt(px(2.0))
+                            .pr(px(10.0))
+                            .pb(px(10.0))
+                            .child(
+                                div()
+                                    .id("app-shell")
+                                    .size_full()
+                                    .rounded(tokens.radius_shell)
+                                    .bg(tokens.bg_shell)
+                                    .border_1()
+                                    .border_color(tokens.line_hairline)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .h(px(46.0))
+                                            .w_full()
+                                            .px(px(20.0))
+                                            .border_b_1()
+                                            .border_color(tokens.line_hairline)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(tokens.text_primary)
+                                                    .child(state_snapshot.active_route.title()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .when(is_remote_ssh, |actions| {
+                                                        actions.child(
+                                                            WriteLockPill::new(
+                                                                "header-write-lock-pill",
+                                                                state_snapshot.write_lock,
+                                                            )
+                                                            .on_click(on_write_lock_click),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        PaneButton::new(
+                                                            "header-deploy-btn",
+                                                            "Deploy",
+                                                        )
+                                                        .primary()
+                                                        .compact_height()
+                                                        .icon(IconName::Plus)
+                                                        .on_click(on_deploy_click),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("main-viewport")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .overflow_y_scrollbar()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_h_full()
+                                                    .when(!is_topology, |c| {
+                                                        c.px(px(20.0)).py(px(16.0))
+                                                    })
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(body_content),
+                                            ),
+                                    )
+                                    .child(drawer),
+                            ),
+                    ),
+            )
+            .when_some(overlay, |root, ov| root.child(ov))
+    }
+}
