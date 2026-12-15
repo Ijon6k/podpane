@@ -3,11 +3,16 @@
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, Window, px, size};
-use podpane_core::model::HostId;
+use podpane_core::model::{
+    ContainerId, ContainerState, ContainerSummary, HostId, ImageId, ImageSummary, NetworkDriver,
+    NetworkId, NetworkSummary, VolumeSummary,
+};
 use podpane_core::safety::WriteLockMode;
 use podpane_core::theme::PodpaneTheme;
 use podpane_engine::{SessionKey, SessionKind};
-use podpane_ui::state::{ActiveOverlay, AppRoute, SettingsTab};
+use podpane_ui::state::{
+    ActiveOverlay, AppRoute, ContainerSortField, ContainerViewMode, SettingsTab,
+};
 use podpane_ui::theme::PodpaneThemeExt;
 use podpane_ui::{AppRoot, apply_theme, bind_default_keys};
 
@@ -194,6 +199,194 @@ fn pty_sessions_persist_across_route_navigation(cx: &mut TestAppContext) {
 
         window.click("drawer-close-all", cx);
         assert_eq!(root.read(cx).state().read(cx).sessions.len(), 0);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inspector_drawer_resizes_maximizes_and_snaps_to_collapse(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!root.read(cx).state().read(cx).drawer_expanded);
+        assert_eq!(
+            window.find("inspector-drawer").bounds().size.height,
+            px(36.0)
+        );
+
+        // Pull upward to a tall IDE-like height (e.g. 640px inside a 900px viewport).
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.set_drawer_height_clamped(640.0, 900.0);
+            });
+        });
+        window.render_frame(cx);
+        assert!(root.read(cx).state().read(cx).drawer_expanded);
+        assert_eq!(
+            window.find("inspector-drawer").bounds().size.height,
+            px(640.0)
+        );
+
+        // Dragging past max clamps safely below viewport top bar.
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.set_drawer_height_clamped(1500.0, 900.0);
+            });
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("inspector-drawer").bounds().size.height,
+            px(780.0)
+        );
+
+        // Maximize button toggles maximized height and restores cleanly.
+        window.click("drawer-maximize-btn", cx);
+        assert!(root.read(cx).state().read(cx).drawer_maximized);
+        window.click("drawer-maximize-btn", cx);
+        assert!(!root.read(cx).state().read(cx).drawer_maximized);
+
+        // Dragging below 80px snaps back to collapsed 36px bar.
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.set_drawer_height_clamped(60.0, 900.0);
+            });
+        });
+        window.render_frame(cx);
+        assert!(!root.read(cx).state().read(cx).drawer_expanded);
+        assert_eq!(
+            window.find("inspector-drawer").bounds().size.height,
+            px(36.0)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn containers_view_handles_500_items_with_stable_selection_across_sorts(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.containers = (0..520)
+                    .map(|idx| {
+                        let mut c = ContainerSummary::new(
+                            ContainerId::new(format!("ctr-{idx:04}")),
+                            format!("svc-{:03}", 520 - idx),
+                            "nginx:alpine",
+                            if idx % 2 == 0 {
+                                ContainerState::Running
+                            } else {
+                                ContainerState::Exited {
+                                    exit_code: 0,
+                                    oom_killed: false,
+                                }
+                            },
+                        );
+                        c.cpu_percent = f64::from(idx);
+                        c
+                    })
+                    .collect();
+                s.navigate(AppRoute::Containers);
+            });
+        });
+
+        window.render_frame(cx);
+        window.click("ctr-check-ctr-0519", cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .selected_containers
+                .contains("ctr-0519")
+        );
+
+        // Change sort order -> selection keyed by ContainerId remains intact.
+        window.click("ctr-sort-btn", cx);
+        window.click("ctr-sort-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).container_sort,
+            ContainerSortField::NameAsc
+        );
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .selected_containers
+                .contains("ctr-0519")
+        );
+
+        // Switch List <-> Grid cleanly.
+        window.click("ctr-view-grid", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).container_view_mode,
+            ContainerViewMode::Grid
+        );
+        window.click("ctr-view-list", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).container_view_mode,
+            ContainerViewMode::List
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn images_volumes_networks_routes_render_and_open_modals(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.images.push(ImageSummary::new(
+                    ImageId("sha256:demo01".to_string()),
+                    "nginx",
+                    "alpine",
+                    24_000_000,
+                ));
+                s.volumes.push(VolumeSummary::new(
+                    "app_vol",
+                    "local",
+                    "/var/lib/volumes/app_vol",
+                ));
+                s.networks.push(NetworkSummary::new(
+                    NetworkId("net-1".to_string()),
+                    "app_net",
+                    NetworkDriver::Bridge,
+                ));
+            });
+        });
+
+        window.render_frame(cx);
+
+        window.click("nav-images", cx);
+        window.click("images-pull-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::PullImage
+        );
+        window.press("escape", cx);
+
+        window.click("nav-volumes", cx);
+        window.click("volumes-create-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::CreateVolume
+        );
+        window.press("escape", cx);
+
+        window.click("nav-networks", cx);
+        window.click("networks-create-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::CreateNetwork
+        );
+        window.press("escape", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
     })
     .unwrap();
 }

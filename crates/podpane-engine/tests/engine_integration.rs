@@ -6,14 +6,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
-use podpane_core::model::{ContainerId, ContainerState, HostId, RuntimeKind};
+use podpane_core::model::{
+    ContainerId, ContainerState, HostId, ImageId, NetworkId, RuntimeKind, WritableDiffKind,
+};
 use podpane_core::safety::WriteLockMode;
 use podpane_engine::ssh::known_hosts::{
     HostKeyStatus, trust_and_save_host_key, verify_known_hosts_file, verify_known_hosts_str,
 };
 use podpane_engine::{
-    ContainerEngine, EngineError, EnvEntry, GuardedEngine, HttpEngineClient, LogOptions,
-    SessionKey, SessionKind, SessionMultiplexer, diagnose_error,
+    ContainerEngine, CreateNetworkSpec, EngineError, EnvEntry, GuardedEngine, HttpEngineClient,
+    LogOptions, SessionKey, SessionKind, SessionMultiplexer, diagnose_error,
+    reconstruct_run_command, ssh_port_forward_command,
 };
 use podpane_platform::wsl::WslProbeResult;
 use sha1::Sha1;
@@ -116,6 +119,65 @@ fn mock_http_payload(req_line: &str) -> (&'static str, &'static str, Vec<u8>) {
         )
     } else if req_line.starts_with("POST /containers/abc123def456/stop") {
         ("204 No Content", "", Vec::new())
+    } else if req_line.starts_with("GET /containers/abc123def456/changes") {
+        let json = r#"[
+            {"Path": "/tmp/added.txt", "Kind": 1},
+            {"Path": "/etc/hosts", "Kind": 0},
+            {"Path": "/tmp/old.log", "Kind": 2}
+        ]"#;
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            json.as_bytes().to_vec(),
+        )
+    } else if req_line.starts_with("GET /images/sha256%3Aapi/json")
+        || req_line.starts_with("GET /images/sha256:api/json")
+    {
+        let json = r#"{
+            "Id": "sha256:api",
+            "RepoTags": ["ghcr.io/podpane/api:1.2.0"],
+            "Size": 14000000,
+            "Os": "linux",
+            "Architecture": "amd64",
+            "Config": { "WorkingDir": "/app", "Cmd": ["node", "server.js"] }
+        }"#;
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            json.as_bytes().to_vec(),
+        )
+    } else if req_line.starts_with("GET /images/sha256%3Aapi/history")
+        || req_line.starts_with("GET /images/sha256:api/history")
+    {
+        let json = r#"[
+            {"Id": "sha256:l1", "Created": 1700000000, "CreatedBy": "COPY dist /app", "Size": 10000000},
+            {"Id": "sha256:l0", "Created": 1699999000, "CreatedBy": "ADD rootfs /", "Size": 4000000}
+        ]"#;
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            json.as_bytes().to_vec(),
+        )
+    } else if req_line.starts_with("POST /images/create") {
+        ("200 OK", "", b"{\"status\":\"Pull complete\"}".to_vec())
+    } else if req_line.starts_with("POST /volumes/create") {
+        let json =
+            r#"{"Name": "app_data", "Driver": "local", "Mountpoint": "/var/lib/volumes/app_data"}"#;
+        (
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            json.as_bytes().to_vec(),
+        )
+    } else if req_line.starts_with("POST /networks/create") {
+        (
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            br#"{"Id":"net-custom-1"}"#.to_vec(),
+        )
+    } else if req_line.starts_with("POST /networks/net-custom-1/connect")
+        || req_line.starts_with("POST /networks/net-custom-1/disconnect")
+    {
+        ("200 OK", "", Vec::new())
     } else {
         ("404 Not Found", "", b"not found".to_vec())
     }
@@ -478,4 +540,87 @@ fn pty_multiplexer_persists_sessions_and_masks_secrets() {
     assert_eq!(mux.sessions().len(), 2);
     mux.close_all();
     assert!(mux.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn phase4_crud_inspect_diff_and_cli_interop() {
+    let (connector, requests, shutdown) = spawn_mock_engine_server();
+    let client = HttpEngineClient::new(connector, RuntimeKind::Docker);
+    let guarded = GuardedEngine::new(client, "prod-host", WriteLockMode::ReadOnly);
+
+    let cid = ContainerId::new("abc123def456");
+    let img_id = ImageId("sha256:api".to_string());
+
+    // Read-only inspect works in Safe Mode, while mutations send 0 HTTP requests.
+    let diff = guarded.container_changes(&cid).await.unwrap();
+    assert_eq!(diff.len(), 3);
+    assert_eq!(diff[0].kind, WritableDiffKind::Added);
+    assert_eq!(diff[1].kind, WritableDiffKind::Modified);
+    assert_eq!(diff[2].kind, WritableDiffKind::Deleted);
+
+    let img_inspect = guarded.inspect_image(&img_id).await.unwrap();
+    assert_eq!(img_inspect.os, "linux");
+    let layers = guarded.image_history(&img_id).await.unwrap();
+    assert_eq!(layers.len(), 2);
+
+    let baseline = requests.load(Ordering::SeqCst);
+    assert!(matches!(
+        guarded.pull_image("nginx:alpine", None).await.unwrap_err(),
+        EngineError::WriteLocked { .. }
+    ));
+    assert!(matches!(
+        guarded
+            .create_volume("app_data", "local")
+            .await
+            .unwrap_err(),
+        EngineError::WriteLocked { .. }
+    ));
+    assert!(matches!(
+        guarded
+            .create_network(CreateNetworkSpec {
+                name: "app_net".to_string(),
+                driver: "bridge".to_string(),
+                subnet: Some("172.24.0.0/16".to_string()),
+                gateway: Some("172.24.0.1".to_string()),
+                internal: true,
+                enable_ipv6: false,
+            })
+            .await
+            .unwrap_err(),
+        EngineError::WriteLocked { .. }
+    ));
+    assert_eq!(requests.load(Ordering::SeqCst), baseline);
+
+    guarded.unlock_session();
+    guarded
+        .pull_image("nginx:alpine", Some("linux/amd64"))
+        .await
+        .unwrap();
+    let vol = guarded.create_volume("app_data", "local").await.unwrap();
+    assert_eq!(vol.name, "app_data");
+    let nid = guarded
+        .create_network(CreateNetworkSpec {
+            name: "app_net".to_string(),
+            driver: "bridge".to_string(),
+            subnet: None,
+            gateway: None,
+            internal: false,
+            enable_ipv6: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(nid, NetworkId("net-custom-1".to_string()));
+    guarded.connect_network(&nid, &cid).await.unwrap();
+    guarded.disconnect_network(&nid, &cid).await.unwrap();
+
+    let inspect = guarded.inspect_container(&cid).await.unwrap();
+    let cli = reconstruct_run_command(&inspect, RuntimeKind::PodmanRootless);
+    assert!(cli.starts_with("podman run -d --name"));
+    assert!(cli.contains("ghcr.io/podpane/api:1.2.0"));
+    assert_eq!(
+        ssh_port_forward_command("deploy", "198.51.100.10", 22, 5432, 5432),
+        "ssh -N -L 127.0.0.1:5432:127.0.0.1:5432 'deploy@198.51.100.10'"
+    );
+
+    let _ = shutdown.send(());
 }
