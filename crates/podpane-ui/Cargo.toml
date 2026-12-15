@@ -6,9 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+dev-fixtures = []
+
 [dependencies]
 podpane-core.workspace = true
+podpane-platform.workspace = true
 gpui-kit.workspace = true
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
 
 [lints]
 workspace = true

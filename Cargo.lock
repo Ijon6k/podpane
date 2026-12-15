@@ -5709,6 +5709,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "podpane-core",
+ "podpane-platform",
 ]
 
 [[package]]
