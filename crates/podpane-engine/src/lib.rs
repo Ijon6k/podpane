@@ -1,12 +1,20 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use thiserror::Error;
+pub mod client;
+pub mod doctor;
+pub mod error;
+pub mod http_engine;
+pub mod manager;
+pub mod pty;
+pub mod ssh;
+pub mod transport;
 
-#[derive(Debug, Error)]
-pub enum EngineError {
-    #[error("operation blocked while host {host_alias} is in safe mode")]
-    WriteLocked { host_alias: String },
-
-    #[error("engine transport error: {0}")]
-    Transport(String),
-}
+pub use client::{ContainerEngine, ExecResult, GuardedEngine, LogOptions, PingInfo};
+pub use doctor::diagnose_error;
+pub use error::EngineError;
+pub use http_engine::{HttpEngineClient, demux_docker_logs, parse_event_line};
+pub use manager::{EngineManager, HostKeyPromptInfo, HostSnapshot};
+pub use pty::{
+    DEFAULT_SCROLLBACK_LINES, EnvEntry, SessionKey, SessionKind, SessionMultiplexer,
+    TerminalSession, is_sensitive_env_key,
+};
