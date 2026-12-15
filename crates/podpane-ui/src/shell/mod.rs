@@ -8,12 +8,15 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, Styled, Window, div, px,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window, div, px,
 };
 use podpane_core::safety::WriteLockMode;
 
 use crate::components::{PaneButton, WriteLockPill};
-use crate::features::{home::render_home, placeholder::render_route_placeholder};
+use crate::features::{
+    containers::render_containers, home::render_home, images::render_images,
+    networks::render_networks, placeholder::render_route_placeholder, volumes::render_volumes,
+};
 use crate::overlays::{OverlayInputs, render_active_overlay};
 use crate::state::{ActiveOverlay, AppRoute, AppState, SettingsTab};
 use crate::theme::{PodpaneThemeExt, cycle_theme};
@@ -29,6 +32,13 @@ pub struct AppRoot {
     pub ssh_host_input: Entity<InputState>,
     pub ssh_port_input: Entity<InputState>,
     pub ssh_user_input: Entity<InputState>,
+    pub workload_search_input: Entity<InputState>,
+    pub pull_image_input: Entity<InputState>,
+    pub pull_platform_input: Entity<InputState>,
+    pub volume_name_input: Entity<InputState>,
+    pub network_name_input: Entity<InputState>,
+    pub network_subnet_input: Entity<InputState>,
+    pub network_gateway_input: Entity<InputState>,
 }
 
 impl std::fmt::Debug for AppRoot {
@@ -50,6 +60,20 @@ impl AppRoot {
             input
         });
         let ssh_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
+        let workload_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, image, port..."));
+        let pull_image_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("nginx:alpine or ghcr.io/org/app:v1")
+        });
+        let pull_platform_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("linux/amd64 (optional)"));
+        let volume_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("app_data"));
+        let network_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("app_internal"));
+        let network_subnet_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("172.24.0.0/16"));
+        let network_gateway_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("172.24.0.1"));
 
         Self {
             state,
@@ -59,6 +83,13 @@ impl AppRoot {
             ssh_host_input,
             ssh_port_input,
             ssh_user_input,
+            workload_search_input,
+            pull_image_input,
+            pull_platform_input,
+            volume_name_input,
+            network_name_input,
+            network_subnet_input,
+            network_gateway_input,
         }
     }
 
@@ -85,20 +116,30 @@ impl Render for AppRoot {
 
         let body_content = match state_snapshot.active_route {
             AppRoute::Home => render_home(&state_snapshot, cx),
+            AppRoute::Containers => render_containers(&state_snapshot, cx),
+            AppRoute::Images => render_images(&state_snapshot, cx),
+            AppRoute::Volumes => render_volumes(&state_snapshot, cx),
+            AppRoute::Networks => render_networks(&state_snapshot, cx),
             other => render_route_placeholder(other, &state_snapshot, cx),
         };
 
         let is_topology = state_snapshot.active_route == AppRoute::Topology;
         let title_bar = title_bar::render_window_title_bar(&state_snapshot, cx).into_any_element();
         let sidebar = sidebar::render_sidebar(&state_snapshot, cx).into_any_element();
-        let drawer =
-            inspector_drawer::render_inspector_drawer(&state_snapshot, cx).into_any_element();
+        let drawer = inspector_drawer::render_inspector_drawer(&state_snapshot, _window, cx)
+            .into_any_element();
         let overlay_inputs = OverlayInputs {
             command_input: self.command_input.clone(),
             ssh_alias_input: self.ssh_alias_input.clone(),
             ssh_host_input: self.ssh_host_input.clone(),
             ssh_port_input: self.ssh_port_input.clone(),
             ssh_user_input: self.ssh_user_input.clone(),
+            pull_image_input: self.pull_image_input.clone(),
+            pull_platform_input: self.pull_platform_input.clone(),
+            volume_name_input: self.volume_name_input.clone(),
+            network_name_input: self.network_name_input.clone(),
+            network_subnet_input: self.network_subnet_input.clone(),
+            network_gateway_input: self.network_gateway_input.clone(),
         };
         let overlay = render_active_overlay(&state_snapshot, &overlay_inputs, cx);
 
@@ -161,6 +202,28 @@ impl Render for AppRoot {
             cx.notify();
         });
 
+        let on_drawer_drag_move = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            let resizing = this.state.read(cx).drawer_resizing;
+            if resizing {
+                let current_y = f32::from(event.position.y);
+                let viewport_h = f32::from(window.viewport_size().height);
+                this.state.update(cx, |s, _| {
+                    let delta = s.drawer_drag_start_y - current_y;
+                    let target = s.drawer_drag_start_height + delta;
+                    s.set_drawer_height_clamped(target, viewport_h);
+                });
+                cx.notify();
+            }
+        });
+        let on_drawer_drag_up = cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            if this.state.read(cx).drawer_resizing {
+                this.state.update(cx, |s, _| {
+                    s.drawer_resizing = false;
+                });
+                cx.notify();
+            }
+        });
+
         div()
             .id("app-root")
             .track_focus(&self.focus_handle)
@@ -169,6 +232,8 @@ impl Render for AppRoot {
             .bg(window_bg)
             .font_family("Plus Jakarta Sans")
             .text_color(tokens.text_primary)
+            .on_mouse_move(on_drawer_drag_move)
+            .on_mouse_up(MouseButton::Left, on_drawer_drag_up)
             .on_action(on_toggle_sidebar)
             .on_action(on_open_palette)
             .on_action(on_toggle_theme)

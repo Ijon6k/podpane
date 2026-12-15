@@ -1,10 +1,16 @@
 pub mod activity;
 pub mod command_palette;
+pub mod confirm_action;
 pub mod connect_host;
+pub mod create_network;
+pub mod create_volume;
 pub mod engine_error;
 pub mod host_key_trust;
 pub mod host_switcher;
+pub mod port_popover;
+pub mod pull_image;
 pub mod safe_mode;
+pub mod volume_backup;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
@@ -22,6 +28,12 @@ pub struct OverlayInputs {
     pub ssh_host_input: Entity<InputState>,
     pub ssh_port_input: Entity<InputState>,
     pub ssh_user_input: Entity<InputState>,
+    pub pull_image_input: Entity<InputState>,
+    pub pull_platform_input: Entity<InputState>,
+    pub volume_name_input: Entity<InputState>,
+    pub network_name_input: Entity<InputState>,
+    pub network_subnet_input: Entity<InputState>,
+    pub network_gateway_input: Entity<InputState>,
 }
 
 pub fn render_active_overlay(
@@ -54,6 +66,14 @@ pub fn render_active_overlay(
         ActiveOverlay::Activity => activity::render_activity_popover(state, cx),
         ActiveOverlay::EngineError => engine_error::render_engine_error_modal(state, cx),
         ActiveOverlay::HostKeyTrust => host_key_trust::render_host_key_trust_modal(state, cx),
+        ActiveOverlay::PullImage => pull_image::render_pull_image_modal(state, inputs, cx),
+        ActiveOverlay::CreateVolume => create_volume::render_create_volume_modal(state, inputs, cx),
+        ActiveOverlay::VolumeBackupRestore => volume_backup::render_volume_backup_modal(state, cx),
+        ActiveOverlay::CreateNetwork => {
+            create_network::render_create_network_modal(state, inputs, cx)
+        }
+        ActiveOverlay::PortForwardPopover => port_popover::render_port_popover(state, cx),
+        ActiveOverlay::ConfirmAction => confirm_action::render_confirm_action_modal(state, cx),
     };
 
     Some(

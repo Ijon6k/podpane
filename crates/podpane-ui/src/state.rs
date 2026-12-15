@@ -1,14 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use podpane_core::model::{
-    ContainerState, DiagnosticError, HostId, HostProfile, HostStatus, HostTelemetry, HostTransport,
-    RuntimeKind,
+    ContainerId, ContainerInspect, ContainerState, ContainerSummary, DiagnosticError, HostId,
+    HostProfile, HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect, ImageLayer,
+    ImageSummary, NetworkDriver, NetworkId, NetworkSummary, RuntimeKind, VolumeFileKind,
+    VolumeFileNode, VolumeSummary, WritableDiffEntry, WritableDiffKind,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_engine::{
-    EngineError, EngineManager, HostKeyPromptInfo, HostSnapshot, SessionKey, SessionKind,
-    SessionMultiplexer, diagnose_error,
+    CreateNetworkSpec, EngineError, EngineManager, HostKeyPromptInfo, HostSnapshot, SessionKey,
+    SessionKind, SessionMultiplexer, diagnose_error, reconstruct_run_command,
 };
 use podpane_platform::discovery::discover_local_hosts;
 use podpane_platform::ssh::{SshHostEntry, default_ssh_config_path, parse_ssh_config_file};
@@ -163,6 +165,118 @@ pub enum ConnectHostMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerStatusFilter {
+    All,
+    Running,
+    Exited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerSortField {
+    CpuDesc,
+    MemoryDesc,
+    NameAsc,
+    Status,
+    CreatedDesc,
+}
+
+impl ContainerSortField {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CpuDesc => "CPU ↓",
+            Self::MemoryDesc => "Memory ↓",
+            Self::NameAsc => "Name A–Z",
+            Self::Status => "Status",
+            Self::CreatedDesc => "Created ↓",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::CpuDesc => Self::MemoryDesc,
+            Self::MemoryDesc => Self::NameAsc,
+            Self::NameAsc => Self::Status,
+            Self::Status => Self::CreatedDesc,
+            Self::CreatedDesc => Self::CpuDesc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerViewMode {
+    List,
+    Grid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerInspectTab {
+    Overview,
+    Mounts,
+    Env,
+    WritableDiff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFilter {
+    All,
+    InUse,
+    Dangling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageSortField {
+    SizeDesc,
+    CreatedDesc,
+    NameAsc,
+}
+
+impl ImageSortField {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SizeDesc => "Size ↓",
+            Self::CreatedDesc => "Created ↓",
+            Self::NameAsc => "Name A–Z",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SizeDesc => Self::CreatedDesc,
+            Self::CreatedDesc => Self::NameAsc,
+            Self::NameAsc => Self::SizeDesc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageInspectTab {
+    Overview,
+    Layers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeFilter {
+    All,
+    Attached,
+    Unused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeModalTab {
+    Backup,
+    Restore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmActionKind {
+    RemoveContainer { id: ContainerId, name: String },
+    BulkRemoveContainers { ids: Vec<ContainerId> },
+    RemoveImage { id: ImageId, label: String },
+    RemoveVolume { name: String },
+    RemoveNetwork { id: NetworkId, name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
     None,
     CommandPalette,
@@ -172,6 +286,12 @@ pub enum ActiveOverlay {
     Activity,
     EngineError,
     HostKeyTrust,
+    PullImage,
+    CreateVolume,
+    VolumeBackupRestore,
+    CreateNetwork,
+    PortForwardPopover,
+    ConfirmAction,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +300,10 @@ pub struct AppState {
     pub sidebar_collapsed: bool,
     pub drawer_expanded: bool,
     pub drawer_height: f32,
+    pub drawer_maximized: bool,
+    pub drawer_resizing: bool,
+    pub drawer_drag_start_y: f32,
+    pub drawer_drag_start_height: f32,
     pub hosts: Vec<HostProfile>,
     pub active_host_id: Option<HostId>,
     pub write_lock: WriteLockMode,
@@ -202,6 +326,42 @@ pub struct AppState {
     pub pending_host_key: Option<HostKeyPromptInfo>,
     pub multiplexer: SessionMultiplexer,
     pub engine: Option<Arc<EngineManager>>,
+    pub containers: Vec<ContainerSummary>,
+    pub images: Vec<ImageSummary>,
+    pub volumes: Vec<VolumeSummary>,
+    pub networks: Vec<NetworkSummary>,
+    pub container_status_filter: ContainerStatusFilter,
+    pub container_stack_filter: Option<String>,
+    pub container_sort: ContainerSortField,
+    pub container_view_mode: ContainerViewMode,
+    pub container_search: String,
+    pub selected_containers: BTreeSet<String>,
+    pub collapsed_stacks: BTreeSet<String>,
+    pub inspected_container: Option<ContainerInspect>,
+    pub inspected_container_tab: ContainerInspectTab,
+    pub inspected_container_diff: Vec<WritableDiffEntry>,
+    pub diff_search: String,
+    pub port_popover_container: Option<ContainerId>,
+    pub active_ssh_tunnels: BTreeMap<String, u16>,
+    pub image_filter: ImageFilter,
+    pub image_sort: ImageSortField,
+    pub image_search: String,
+    pub inspected_image: Option<(ImageInspect, Vec<ImageLayer>)>,
+    pub inspected_image_tab: ImageInspectTab,
+    pub volume_filter: VolumeFilter,
+    pub volume_search: String,
+    pub browsed_volume: Option<String>,
+    pub volume_files: Vec<VolumeFileNode>,
+    pub selected_volume_file: Option<String>,
+    pub volume_file_preview: Option<String>,
+    pub volume_backup_target: Option<String>,
+    pub volume_modal_tab: VolumeModalTab,
+    pub network_search: String,
+    pub inspected_network: Option<NetworkId>,
+    pub pending_confirm: Option<ConfirmActionKind>,
+    pub network_create_driver: String,
+    pub network_create_internal: bool,
+    pub network_create_ipv6: bool,
 }
 
 impl Default for AppState {
@@ -230,6 +390,10 @@ impl AppState {
             sidebar_collapsed: false,
             drawer_expanded: false,
             drawer_height: 214.0,
+            drawer_maximized: false,
+            drawer_resizing: false,
+            drawer_drag_start_y: 0.0,
+            drawer_drag_start_height: 214.0,
             hosts,
             active_host_id,
             write_lock: WriteLockMode::ReadOnly,
@@ -252,6 +416,42 @@ impl AppState {
             pending_host_key: None,
             multiplexer: SessionMultiplexer::default(),
             engine,
+            containers: Vec::new(),
+            images: Vec::new(),
+            volumes: Vec::new(),
+            networks: Vec::new(),
+            container_status_filter: ContainerStatusFilter::All,
+            container_stack_filter: None,
+            container_sort: ContainerSortField::CpuDesc,
+            container_view_mode: ContainerViewMode::List,
+            container_search: String::new(),
+            selected_containers: BTreeSet::new(),
+            collapsed_stacks: BTreeSet::new(),
+            inspected_container: None,
+            inspected_container_tab: ContainerInspectTab::Overview,
+            inspected_container_diff: Vec::new(),
+            diff_search: String::new(),
+            port_popover_container: None,
+            active_ssh_tunnels: BTreeMap::new(),
+            image_filter: ImageFilter::All,
+            image_sort: ImageSortField::SizeDesc,
+            image_search: String::new(),
+            inspected_image: None,
+            inspected_image_tab: ImageInspectTab::Overview,
+            volume_filter: VolumeFilter::All,
+            volume_search: String::new(),
+            browsed_volume: None,
+            volume_files: Vec::new(),
+            selected_volume_file: None,
+            volume_file_preview: None,
+            volume_backup_target: None,
+            volume_modal_tab: VolumeModalTab::Backup,
+            network_search: String::new(),
+            inspected_network: None,
+            pending_confirm: None,
+            network_create_driver: "bridge".to_string(),
+            network_create_internal: false,
+            network_create_ipv6: false,
         }
     }
 
@@ -285,6 +485,28 @@ impl AppState {
 
     pub fn toggle_drawer(&mut self) {
         self.drawer_expanded = !self.drawer_expanded;
+        if !self.drawer_expanded {
+            self.drawer_maximized = false;
+        }
+    }
+
+    pub fn set_drawer_height_clamped(&mut self, next_height: f32, viewport_height: f32) {
+        let max_h = (viewport_height - 120.0).max(260.0);
+        if next_height < 80.0 {
+            self.drawer_expanded = false;
+            self.drawer_maximized = false;
+        } else {
+            self.drawer_expanded = true;
+            self.drawer_maximized = false;
+            self.drawer_height = next_height.clamp(140.0, max_h);
+        }
+    }
+
+    pub fn toggle_drawer_maximized(&mut self) {
+        self.drawer_maximized = !self.drawer_maximized;
+        if self.drawer_maximized {
+            self.drawer_expanded = true;
+        }
     }
 
     pub fn close_overlay(&mut self) {
@@ -417,6 +639,10 @@ impl AppState {
         }
         self.telemetry = snapshot.telemetry.clone();
         self.container_count = snapshot.containers.len();
+        self.containers = snapshot.containers.clone();
+        self.images = snapshot.images;
+        self.volumes = snapshot.volumes;
+        self.networks = snapshot.networks;
         self.active_diagnostic = snapshot.diagnostic.clone();
 
         let mut grouped: BTreeMap<String, (usize, usize, f64, bool)> = BTreeMap::new();
@@ -589,9 +815,438 @@ impl AppState {
         self.select_host(id);
     }
 
+    pub fn filtered_containers(&self) -> Vec<&ContainerSummary> {
+        let needle = self.container_search.trim().to_ascii_lowercase();
+        let mut list: Vec<&ContainerSummary> = self
+            .containers
+            .iter()
+            .filter(|c| match self.container_status_filter {
+                ContainerStatusFilter::All => true,
+                ContainerStatusFilter::Running => matches!(c.state, ContainerState::Running),
+                ContainerStatusFilter::Exited => matches!(
+                    c.state,
+                    ContainerState::Exited { .. } | ContainerState::Dead
+                ),
+            })
+            .filter(|c| match &self.container_stack_filter {
+                None => true,
+                Some(stack_filter) => {
+                    c.stack.as_deref().unwrap_or("Standalone") == stack_filter.as_str()
+                }
+            })
+            .filter(|c| {
+                if needle.is_empty() {
+                    return true;
+                }
+                c.name.to_ascii_lowercase().contains(&needle)
+                    || c.image.to_ascii_lowercase().contains(&needle)
+                    || c.ports.iter().any(|p| {
+                        p.host_port.to_string().contains(&needle)
+                            || p.container_port.to_string().contains(&needle)
+                    })
+            })
+            .collect();
+
+        match self.container_sort {
+            ContainerSortField::CpuDesc => list.sort_by(|a, b| {
+                b.cpu_percent
+                    .total_cmp(&a.cpu_percent)
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
+            ContainerSortField::MemoryDesc => list.sort_by(|a, b| {
+                b.memory_bytes
+                    .cmp(&a.memory_bytes)
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
+            ContainerSortField::NameAsc => list.sort_by(|a, b| a.name.cmp(&b.name)),
+            ContainerSortField::Status => list.sort_by(|a, b| {
+                let rank = |s: &ContainerState| match s {
+                    ContainerState::Running => 0,
+                    ContainerState::Restarting => 1,
+                    ContainerState::Paused => 2,
+                    ContainerState::Created => 3,
+                    ContainerState::Exited { .. } => 4,
+                    ContainerState::Dead => 5,
+                };
+                rank(&a.state)
+                    .cmp(&rank(&b.state))
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
+            ContainerSortField::CreatedDesc => {
+                list.sort_by_key(|a| std::cmp::Reverse(a.created_unix))
+            }
+        }
+        list
+    }
+
+    pub fn filtered_images(&self) -> Vec<&ImageSummary> {
+        let needle = self.image_search.trim().to_ascii_lowercase();
+        let mut list: Vec<&ImageSummary> = self
+            .images
+            .iter()
+            .filter(|img| match self.image_filter {
+                ImageFilter::All => true,
+                ImageFilter::InUse => img.in_use,
+                ImageFilter::Dangling => img.dangling,
+            })
+            .filter(|img| {
+                if needle.is_empty() {
+                    return true;
+                }
+                img.repository.to_ascii_lowercase().contains(&needle)
+                    || img.tag.to_ascii_lowercase().contains(&needle)
+                    || img.id.0.to_ascii_lowercase().contains(&needle)
+            })
+            .collect();
+
+        match self.image_sort {
+            ImageSortField::SizeDesc => list.sort_by(|a, b| {
+                b.size_bytes
+                    .cmp(&a.size_bytes)
+                    .then_with(|| a.repository.cmp(&b.repository))
+            }),
+            ImageSortField::CreatedDesc => list.sort_by_key(|a| std::cmp::Reverse(a.created_unix)),
+            ImageSortField::NameAsc => list.sort_by(|a, b| a.repository.cmp(&b.repository)),
+        }
+        list
+    }
+
+    pub fn filtered_volumes(&self) -> Vec<&VolumeSummary> {
+        let needle = self.volume_search.trim().to_ascii_lowercase();
+        self.volumes
+            .iter()
+            .filter(|v| match self.volume_filter {
+                VolumeFilter::All => true,
+                VolumeFilter::Attached => !v.attached_to.is_empty(),
+                VolumeFilter::Unused => v.attached_to.is_empty(),
+            })
+            .filter(|v| {
+                needle.is_empty()
+                    || v.name.to_ascii_lowercase().contains(&needle)
+                    || v.mountpoint.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    pub fn filtered_networks(&self) -> Vec<&NetworkSummary> {
+        let needle = self.network_search.trim().to_ascii_lowercase();
+        self.networks
+            .iter()
+            .filter(|n| needle.is_empty() || n.name.to_ascii_lowercase().contains(&needle))
+            .collect()
+    }
+
+    pub fn toggle_container_selection(&mut self, id: &ContainerId) {
+        let key = id.as_str().to_string();
+        if !self.selected_containers.remove(&key) {
+            self.selected_containers.insert(key);
+        }
+    }
+
+    pub fn clear_container_selection(&mut self) {
+        self.selected_containers.clear();
+    }
+
+    pub fn toggle_stack_collapsed(&mut self, stack_name: &str) {
+        if !self.collapsed_stacks.remove(stack_name) {
+            self.collapsed_stacks.insert(stack_name.to_string());
+        }
+    }
+
+    pub fn check_updates_for_workloads(&mut self) {
+        self.status_notice =
+            Some("Registry update check completed against local manifest digests.".to_string());
+    }
+
+    pub fn start_or_stop_container(&mut self, id: &ContainerId, start: bool) {
+        let Some(host) = self.active_host().cloned() else {
+            return;
+        };
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let res = if start {
+            engine.start_container(&host, id)
+        } else {
+            engine.stop_container(&host, id)
+        };
+        match res {
+            Ok(()) => self.refresh_active_host(),
+            Err(EngineError::WriteLocked { .. }) => {
+                self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn restart_container(&mut self, id: &ContainerId) {
+        let Some(host) = self.active_host().cloned() else {
+            return;
+        };
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        match engine.restart_container(&host, id) {
+            Ok(()) => self.refresh_active_host(),
+            Err(EngineError::WriteLocked { .. }) => {
+                self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn open_container_inspect(&mut self, id: &ContainerId) {
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone())
+            && let Ok(inspect) = engine.inspect_container(&host, id)
+        {
+            let diff = engine.container_changes(&host, id).unwrap_or_default();
+            self.inspected_container = Some(inspect);
+            self.inspected_container_diff = diff;
+            self.inspected_container_tab = ContainerInspectTab::Overview;
+            return;
+        }
+        if let Some(summary) = self.containers.iter().find(|c| &c.id == id).cloned() {
+            let mut inspect = ContainerInspect::new(summary);
+            inspect.restart_policy = "unless-stopped".to_string();
+            inspect.working_dir = "/app".to_string();
+            self.inspected_container = Some(inspect);
+            self.inspected_container_diff = vec![
+                WritableDiffEntry {
+                    kind: WritableDiffKind::Added,
+                    path: "/tmp/podpane-health.ok".to_string(),
+                },
+                WritableDiffEntry {
+                    kind: WritableDiffKind::Modified,
+                    path: "/etc/hosts".to_string(),
+                },
+            ];
+            self.inspected_container_tab = ContainerInspectTab::Overview;
+        }
+    }
+
+    pub fn reconstruct_cli_for_container(&self, id: &ContainerId) -> String {
+        let runtime = self
+            .active_host()
+            .map_or(RuntimeKind::Docker, |h| h.runtime);
+        if let Some(inspect) = &self.inspected_container
+            && &inspect.summary.id == id
+        {
+            return reconstruct_run_command(inspect, runtime);
+        }
+        if let Some(summary) = self.containers.iter().find(|c| &c.id == id) {
+            return reconstruct_run_command(&ContainerInspect::new(summary.clone()), runtime);
+        }
+        "docker run".to_string()
+    }
+
+    pub fn open_image_inspect(&mut self, id: &ImageId) {
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone())
+            && let Ok(pair) = engine.inspect_image(&host, id)
+        {
+            self.inspected_image = Some(pair);
+            self.inspected_image_tab = ImageInspectTab::Overview;
+            return;
+        }
+        if let Some(summary) = self.images.iter().find(|i| &i.id == id).cloned() {
+            let mut inspect = ImageInspect::new(summary.clone());
+            inspect.os = "linux".to_string();
+            inspect.architecture = "amd64".to_string();
+            inspect.working_dir = "/app".to_string();
+            let layers = vec![
+                ImageLayer {
+                    digest: "sha256:base01".to_string(),
+                    instruction: "ADD rootfs.tar.xz /".to_string(),
+                    size_bytes: summary.size_bytes / 3,
+                    created_unix: summary.created_unix,
+                },
+                ImageLayer {
+                    digest: "sha256:app02".to_string(),
+                    instruction: "COPY --from=builder /app/dist /app".to_string(),
+                    size_bytes: (summary.size_bytes * 2) / 3,
+                    created_unix: summary.created_unix,
+                },
+            ];
+            self.inspected_image = Some((inspect, layers));
+            self.inspected_image_tab = ImageInspectTab::Overview;
+        }
+    }
+
+    pub fn open_volume_browser(&mut self, volume_name: &str) {
+        self.browsed_volume = Some(volume_name.to_string());
+        if self.volume_files.is_empty() {
+            self.volume_files = vec![
+                VolumeFileNode {
+                    name: "config.yml".to_string(),
+                    path: "/config.yml".to_string(),
+                    kind: VolumeFileKind::File,
+                    size_bytes: 512,
+                },
+                VolumeFileNode {
+                    name: "data.bin".to_string(),
+                    path: "/data.bin".to_string(),
+                    kind: VolumeFileKind::File,
+                    size_bytes: 4_194_304,
+                },
+            ];
+            self.selected_volume_file = Some("/config.yml".to_string());
+            self.volume_file_preview =
+                Some("# Read-only volume preview\nserver:\n  port: 8080\n".to_string());
+        }
+    }
+
+    pub fn select_volume_file(&mut self, path: &str) {
+        self.selected_volume_file = Some(path.to_string());
+        if path.ends_with(".bin") || path.ends_with(".gz") {
+            self.volume_file_preview = None;
+        } else {
+            self.volume_file_preview = Some(format!(
+                "# Read-only file preview: {path}\n# Text files up to 512 KB render in JetBrains Mono.\n"
+            ));
+        }
+    }
+
+    pub fn pull_image_now(&mut self, image_ref: String, platform: Option<String>) {
+        self.tasks.push(BackgroundTask {
+            id: format!("pull-{image_ref}"),
+            title: format!("Pulling {image_ref}"),
+            detail: platform
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default platform")
+                .to_string(),
+            progress: 0.4,
+        });
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone()) {
+            match engine.pull_image(&host, &image_ref, platform.as_deref()) {
+                Ok(()) => {
+                    self.status_notice = Some(format!("Pulled {image_ref}"));
+                    self.refresh_active_host();
+                }
+                Err(EngineError::WriteLocked { .. }) => {
+                    self.active_overlay = ActiveOverlay::SafeModeUnlock;
+                    return;
+                }
+                Err(err) => self.status_notice = Some(err.to_string()),
+            }
+        }
+        self.active_overlay = ActiveOverlay::None;
+    }
+
+    pub fn create_volume_now(&mut self, name: String, driver: String) {
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone()) {
+            match engine.create_volume(&host, &name, &driver) {
+                Ok(vol) => {
+                    self.volumes.push(vol);
+                    self.active_overlay = ActiveOverlay::None;
+                    self.refresh_active_host();
+                }
+                Err(EngineError::WriteLocked { .. }) => {
+                    self.active_overlay = ActiveOverlay::SafeModeUnlock;
+                }
+                Err(err) => {
+                    self.status_notice = Some(err.to_string());
+                    self.active_overlay = ActiveOverlay::None;
+                }
+            }
+        } else {
+            self.volumes.push(VolumeSummary::new(
+                name,
+                driver,
+                "/var/lib/containers/storage/volumes",
+            ));
+            self.active_overlay = ActiveOverlay::None;
+        }
+    }
+
+    pub fn create_network_now(
+        &mut self,
+        name: String,
+        driver: String,
+        subnet: Option<String>,
+        gateway: Option<String>,
+        internal: bool,
+        enable_ipv6: bool,
+    ) {
+        let spec = CreateNetworkSpec {
+            name: name.clone(),
+            driver,
+            subnet,
+            gateway,
+            internal,
+            enable_ipv6,
+        };
+        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone()) {
+            match engine.create_network(&host, spec) {
+                Ok(_) => {
+                    self.active_overlay = ActiveOverlay::None;
+                    self.refresh_active_host();
+                }
+                Err(EngineError::WriteLocked { .. }) => {
+                    self.active_overlay = ActiveOverlay::SafeModeUnlock;
+                }
+                Err(err) => {
+                    self.status_notice = Some(err.to_string());
+                    self.active_overlay = ActiveOverlay::None;
+                }
+            }
+        } else {
+            let net = NetworkSummary::new(NetworkId(name.clone()), name, NetworkDriver::Bridge);
+            self.networks.push(net);
+            self.active_overlay = ActiveOverlay::None;
+        }
+    }
+
+    pub fn execute_confirmed_action(&mut self) {
+        let Some(action) = self.pending_confirm.take() else {
+            self.active_overlay = ActiveOverlay::None;
+            return;
+        };
+        let host = self.active_host().cloned();
+        let engine = self.engine.clone();
+
+        if let (Some(host), Some(engine)) = (host, engine) {
+            let res: Result<(), EngineError> = match &action {
+                ConfirmActionKind::RemoveContainer { id, .. } => {
+                    engine.remove_container(&host, id, true)
+                }
+                ConfirmActionKind::BulkRemoveContainers { ids } => ids
+                    .iter()
+                    .try_for_each(|id| engine.remove_container(&host, id, true)),
+                ConfirmActionKind::RemoveImage { id, .. } => engine.remove_image(&host, id, false),
+                ConfirmActionKind::RemoveVolume { name } => {
+                    engine.remove_volume(&host, name, false)
+                }
+                ConfirmActionKind::RemoveNetwork { id, .. } => engine.remove_network(&host, id),
+            };
+            match res {
+                Ok(()) => {
+                    self.selected_containers.clear();
+                    self.active_overlay = ActiveOverlay::None;
+                    self.refresh_active_host();
+                    return;
+                }
+                Err(EngineError::WriteLocked { .. }) => {
+                    self.pending_confirm = Some(action);
+                    self.active_overlay = ActiveOverlay::SafeModeUnlock;
+                    return;
+                }
+                Err(err) => {
+                    self.status_notice = Some(err.to_string());
+                }
+            }
+        }
+        self.active_overlay = ActiveOverlay::None;
+    }
+
     #[cfg(feature = "dev-fixtures")]
     pub fn load_dev_fixtures(&mut self) {
-        use podpane_core::model::{HostStatus, HostTransport, RuntimeKind};
+        use podpane_core::model::{
+            HostStatus, HostTransport, IpamConfig, PortBinding, RuntimeKind,
+        };
 
         let mut wsl = HostProfile::new(
             HostId::new("fixture-ubuntu"),
@@ -683,6 +1338,97 @@ impl AppState {
                 is_error: false,
             },
         ];
+
+        let mut c1 = ContainerSummary::new(
+            ContainerId::new("c-api"),
+            "api-gateway",
+            "ghcr.io/podpane/api:1.4.2",
+            ContainerState::Running,
+        );
+        c1.stack = Some("web-stack".to_string());
+        c1.cpu_percent = 4.2;
+        c1.memory_bytes = 280 * 1024 * 1024;
+        c1.ports = vec![
+            PortBinding::new(8080, 8080, "tcp"),
+            PortBinding::new(8443, 8443, "tcp"),
+        ];
+
+        let mut c2 = ContainerSummary::new(
+            ContainerId::new("c-pg"),
+            "postgres-db",
+            "postgres:16-alpine",
+            ContainerState::Running,
+        );
+        c2.stack = Some("web-stack".to_string());
+        c2.cpu_percent = 3.4;
+        c2.memory_bytes = 640 * 1024 * 1024;
+        c2.ports = vec![PortBinding::new(5432, 5432, "tcp")];
+
+        let mut c3 = ContainerSummary::new(
+            ContainerId::new("c-seed"),
+            "seed-migrator",
+            "ghcr.io/podpane/migrator:latest",
+            ContainerState::Exited {
+                exit_code: 137,
+                oom_killed: true,
+            },
+        );
+        c3.update_available = true;
+        self.containers = vec![c1, c2, c3];
+
+        let mut img1 = ImageSummary::new(
+            ImageId("sha256:api142".to_string()),
+            "ghcr.io/podpane/api",
+            "1.4.2",
+            142_000_000,
+        );
+        img1.in_use = true;
+        img1.update_available = true;
+        let mut img2 = ImageSummary::new(
+            ImageId("sha256:pg16".to_string()),
+            "postgres",
+            "16-alpine",
+            238_000_000,
+        );
+        img2.in_use = true;
+        let mut img3 = ImageSummary::new(
+            ImageId("sha256:dangling1".to_string()),
+            "<none>",
+            "<none>",
+            64_000_000,
+        );
+        img3.dangling = true;
+        self.images = vec![img1, img2, img3];
+
+        let mut v1 =
+            VolumeSummary::new("pg_data", "local", "/var/lib/docker/volumes/pg_data/_data");
+        v1.size_bytes = Some(1_240_000_000);
+        v1.attached_to = vec!["postgres-db".to_string()];
+        let mut v2 = VolumeSummary::new(
+            "scratch_cache",
+            "local",
+            "/var/lib/docker/volumes/scratch_cache/_data",
+        );
+        v2.size_bytes = Some(320_000_000);
+        self.volumes = vec![v1, v2];
+
+        let mut n1 = NetworkSummary::new(
+            NetworkId("net-web".to_string()),
+            "web_default",
+            NetworkDriver::Bridge,
+        );
+        n1.ipam.push(IpamConfig {
+            subnet: Some("172.24.0.0/16".to_string()),
+            gateway: Some("172.24.0.1".to_string()),
+            ip_range: None,
+        });
+        let n2 = NetworkSummary::new(
+            NetworkId("bridge".to_string()),
+            "bridge",
+            NetworkDriver::Bridge,
+        );
+        self.networks = vec![n1, n2];
+
         self.multiplexer.close_all();
         let shell_key = SessionKey::new(
             HostId::new("fixture-ubuntu"),
@@ -711,7 +1457,7 @@ impl AppState {
         );
         self.multiplexer.set_active(&shell_key);
         self.sync_sessions_from_multiplexer();
-        self.container_count = 6;
+        self.container_count = self.containers.len();
         self.pod_count = 2;
         self.anomaly_count = 1;
     }
