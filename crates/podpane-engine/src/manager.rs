@@ -3,15 +3,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use podpane_core::model::{
-    ContainerId, ContainerSummary, DiagnosticError, HostId, HostProfile, HostStatus, HostTelemetry,
-    HostTransport, RuntimeKind,
+    ContainerId, ContainerInspect, ContainerSummary, DiagnosticError, HostId, HostProfile,
+    HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect, ImageLayer, ImageSummary,
+    NetworkId, NetworkSummary, RuntimeKind, VolumeSummary, WritableDiffEntry,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_platform::keyring::{CredentialStore, NativeKeyringStore};
 use podpane_platform::wsl::{probe_wsl_systemd_and_sockets, start_distro, stop_distro};
 use tokio::runtime::{Builder, Runtime};
 
-use crate::client::{ContainerEngine, GuardedEngine, LogOptions};
+use crate::client::{ContainerEngine, CreateNetworkSpec, GuardedEngine, LogOptions};
 use crate::doctor::diagnose_error;
 use crate::error::EngineError;
 use crate::http_engine::HttpEngineClient;
@@ -28,6 +29,9 @@ pub struct HostSnapshot {
     pub runtime: RuntimeKind,
     pub runtime_version: Option<String>,
     pub containers: Vec<ContainerSummary>,
+    pub images: Vec<ImageSummary>,
+    pub volumes: Vec<VolumeSummary>,
+    pub networks: Vec<NetworkSummary>,
     pub telemetry: HostTelemetry,
     pub diagnostic: Option<DiagnosticError>,
 }
@@ -129,41 +133,207 @@ impl EngineManager {
         let container_id = container_id.clone();
         self.runtime.block_on(async move {
             let engine = self.build_guarded_engine(&profile, lock).await?;
-            match engine {
-                AnyGuardedEngine::Local(e) => {
-                    e.container_logs(
-                        &container_id,
-                        LogOptions {
-                            tail,
-                            timestamps: true,
-                            follow: false,
-                        },
-                    )
-                    .await
-                }
-                AnyGuardedEngine::Wsl(e) => {
-                    e.container_logs(
-                        &container_id,
-                        LogOptions {
-                            tail,
-                            timestamps: true,
-                            follow: false,
-                        },
-                    )
-                    .await
-                }
-                AnyGuardedEngine::Ssh(e) => {
-                    e.container_logs(
-                        &container_id,
-                        LogOptions {
-                            tail,
-                            timestamps: true,
-                            follow: false,
-                        },
-                    )
-                    .await
-                }
-            }
+            engine
+                .container_logs(
+                    &container_id,
+                    LogOptions {
+                        tail,
+                        timestamps: true,
+                        follow: false,
+                    },
+                )
+                .await
+        })
+    }
+
+    pub fn run_engine_op<T, F, Fut>(&self, profile: &HostProfile, op: F) -> Result<T, EngineError>
+    where
+        F: FnOnce(Arc<dyn ContainerEngine>) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T, EngineError>> + Send,
+        T: Send,
+    {
+        let lock = self.write_lock_for_host(profile);
+        let profile = profile.clone();
+        self.runtime.block_on(async move {
+            let engine = self.build_guarded_engine(&profile, lock).await?;
+            op(engine).await
+        })
+    }
+
+    pub fn start_container(
+        &self,
+        profile: &HostProfile,
+        id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.start_container(&id).await },
+        )
+    }
+
+    pub fn stop_container(
+        &self,
+        profile: &HostProfile,
+        id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(profile, move |e| async move {
+            e.stop_container(&id, Some(10)).await
+        })
+    }
+
+    pub fn restart_container(
+        &self,
+        profile: &HostProfile,
+        id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.restart_container(&id).await },
+        )
+    }
+
+    pub fn remove_container(
+        &self,
+        profile: &HostProfile,
+        id: &ContainerId,
+        force: bool,
+    ) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(profile, move |e| async move {
+            e.remove_container(&id, force, false).await
+        })
+    }
+
+    pub fn inspect_container(
+        &self,
+        profile: &HostProfile,
+        id: &ContainerId,
+    ) -> Result<ContainerInspect, EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.inspect_container(&id).await },
+        )
+    }
+
+    pub fn container_changes(
+        &self,
+        profile: &HostProfile,
+        id: &ContainerId,
+    ) -> Result<Vec<WritableDiffEntry>, EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.container_changes(&id).await },
+        )
+    }
+
+    pub fn pull_image(
+        &self,
+        profile: &HostProfile,
+        image_ref: &str,
+        platform: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let image_ref = image_ref.to_string();
+        let platform = platform.map(str::to_string);
+        self.run_engine_op(profile, move |e| async move {
+            e.pull_image(&image_ref, platform.as_deref()).await
+        })
+    }
+
+    pub fn inspect_image(
+        &self,
+        profile: &HostProfile,
+        id: &ImageId,
+    ) -> Result<(ImageInspect, Vec<ImageLayer>), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(profile, move |e| async move {
+            let inspect = e.inspect_image(&id).await?;
+            let layers = e.image_history(&id).await.unwrap_or_default();
+            Ok((inspect, layers))
+        })
+    }
+
+    pub fn remove_image(
+        &self,
+        profile: &HostProfile,
+        id: &ImageId,
+        force: bool,
+    ) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.remove_image(&id, force).await },
+        )
+    }
+
+    pub fn create_volume(
+        &self,
+        profile: &HostProfile,
+        name: &str,
+        driver: &str,
+    ) -> Result<VolumeSummary, EngineError> {
+        let name = name.to_string();
+        let driver = driver.to_string();
+        self.run_engine_op(profile, move |e| async move {
+            e.create_volume(&name, &driver).await
+        })
+    }
+
+    pub fn remove_volume(
+        &self,
+        profile: &HostProfile,
+        name: &str,
+        force: bool,
+    ) -> Result<(), EngineError> {
+        let name = name.to_string();
+        self.run_engine_op(profile, move |e| async move {
+            e.remove_volume(&name, force).await
+        })
+    }
+
+    pub fn create_network(
+        &self,
+        profile: &HostProfile,
+        spec: CreateNetworkSpec,
+    ) -> Result<NetworkId, EngineError> {
+        self.run_engine_op(
+            profile,
+            move |e| async move { e.create_network(spec).await },
+        )
+    }
+
+    pub fn remove_network(&self, profile: &HostProfile, id: &NetworkId) -> Result<(), EngineError> {
+        let id = id.clone();
+        self.run_engine_op(profile, move |e| async move { e.remove_network(&id).await })
+    }
+
+    pub fn connect_network(
+        &self,
+        profile: &HostProfile,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        let nid = network_id.clone();
+        let cid = container_id.clone();
+        self.run_engine_op(profile, move |e| async move {
+            e.connect_network(&nid, &cid).await
+        })
+    }
+
+    pub fn disconnect_network(
+        &self,
+        profile: &HostProfile,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        let nid = network_id.clone();
+        let cid = container_id.clone();
+        self.run_engine_op(profile, move |e| async move {
+            e.disconnect_network(&nid, &cid).await
         })
     }
 
@@ -247,6 +417,9 @@ impl EngineManager {
                     runtime: profile.runtime,
                     runtime_version: profile.runtime_version.clone(),
                     containers: Vec::new(),
+                    images: Vec::new(),
+                    volumes: Vec::new(),
+                    networks: Vec::new(),
                     telemetry: HostTelemetry::default(),
                     diagnostic: Some(diag),
                 };
@@ -256,6 +429,9 @@ impl EngineManager {
         match engine.ping().await {
             Ok(ping) => {
                 let containers = engine.list_containers(true).await.unwrap_or_default();
+                let images = engine.list_images().await.unwrap_or_default();
+                let volumes = engine.list_volumes().await.unwrap_or_default();
+                let networks = engine.list_networks().await.unwrap_or_default();
                 let mut telemetry = HostTelemetry::default();
                 telemetry.cpu_percent = containers.iter().map(|c| c.cpu_percent).sum();
                 telemetry.memory_used_bytes = containers.iter().map(|c| c.memory_bytes).sum();
@@ -268,6 +444,9 @@ impl EngineManager {
                     runtime: ping.runtime,
                     runtime_version: ping.api_version,
                     containers,
+                    images,
+                    volumes,
+                    networks,
                     telemetry,
                     diagnostic: None,
                 }
@@ -291,6 +470,9 @@ impl EngineManager {
                     runtime: profile.runtime,
                     runtime_version: profile.runtime_version.clone(),
                     containers: Vec::new(),
+                    images: Vec::new(),
+                    volumes: Vec::new(),
+                    networks: Vec::new(),
                     telemetry: HostTelemetry::default(),
                     diagnostic: Some(diag),
                 }
@@ -302,13 +484,13 @@ impl EngineManager {
         &self,
         profile: &HostProfile,
         lock: Arc<RwLock<WriteLockMode>>,
-    ) -> Result<AnyGuardedEngine, EngineError> {
+    ) -> Result<Arc<dyn ContainerEngine>, EngineError> {
         match &profile.transport {
             #[cfg(unix)]
             HostTransport::LocalUnixSocket { path } => {
                 let connector = crate::transport::UnixSocketConnector::new(path);
                 let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(AnyGuardedEngine::Local(GuardedEngine::with_shared_lock(
+                Ok(Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
@@ -318,7 +500,7 @@ impl EngineManager {
             HostTransport::WindowsNamedPipe { pipe_name } => {
                 let connector = crate::transport::NamedPipeConnector::new(pipe_name);
                 let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(AnyGuardedEngine::Local(GuardedEngine::with_shared_lock(
+                Ok(Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
@@ -330,7 +512,7 @@ impl EngineManager {
             } => {
                 let connector = WslRelayConnector::new(distro_name, socket_path);
                 let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(AnyGuardedEngine::Wsl(GuardedEngine::with_shared_lock(
+                Ok(Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
@@ -377,7 +559,7 @@ impl EngineManager {
                 let prefer_podman = !matches!(profile.runtime, RuntimeKind::Docker);
                 let connector = SshSocketConnector::new(session, remote_sock, prefer_podman);
                 let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(AnyGuardedEngine::Ssh(GuardedEngine::with_shared_lock(
+                Ok(Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
@@ -387,33 +569,6 @@ impl EngineManager {
             other => Err(EngineError::Transport(format!(
                 "unsupported transport on current OS: {other:?}"
             ))),
-        }
-    }
-}
-
-enum AnyGuardedEngine {
-    #[cfg(unix)]
-    Local(GuardedEngine<HttpEngineClient<crate::transport::UnixSocketConnector>>),
-    #[cfg(windows)]
-    Local(GuardedEngine<HttpEngineClient<crate::transport::NamedPipeConnector>>),
-    Wsl(GuardedEngine<HttpEngineClient<WslRelayConnector>>),
-    Ssh(GuardedEngine<HttpEngineClient<SshSocketConnector>>),
-}
-
-impl AnyGuardedEngine {
-    async fn ping(&self) -> Result<crate::client::PingInfo, EngineError> {
-        match self {
-            Self::Local(e) => e.ping().await,
-            Self::Wsl(e) => e.ping().await,
-            Self::Ssh(e) => e.ping().await,
-        }
-    }
-
-    async fn list_containers(&self, all: bool) -> Result<Vec<ContainerSummary>, EngineError> {
-        match self {
-            Self::Local(e) => e.list_containers(all).await,
-            Self::Wsl(e) => e.list_containers(all).await,
-            Self::Ssh(e) => e.list_containers(all).await,
         }
     }
 }

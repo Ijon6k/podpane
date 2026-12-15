@@ -8,14 +8,15 @@ use hyper::body::Body as _;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use podpane_core::model::{
-    ContainerId, ContainerInspect, ContainerMetricsSample, ContainerState, ContainerSummary,
-    DiskUsageCategory, EngineEvent, EventSeverity, ImageId, ImageSummary, IpamConfig, MountSpec,
-    NetworkDriver, NetworkId, NetworkSummary, PortBinding, PruneDryRunPlan, RuntimeKind,
-    StorageBreakdown, VolumeSummary,
+    AttachedEndpoint, ContainerId, ContainerInspect, ContainerMetricsSample, ContainerState,
+    ContainerSummary, DiskUsageCategory, EngineEvent, EventSeverity, ImageId, ImageInspect,
+    ImageLayer, ImageSummary, IpamConfig, MountSpec, NetworkDriver, NetworkId, NetworkSummary,
+    PortBinding, PruneDryRunPlan, RuntimeKind, StorageBreakdown, VolumeSummary, WritableDiffEntry,
+    WritableDiffKind,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::client::{ContainerEngine, LogOptions, PingInfo};
+use crate::client::{ContainerEngine, CreateNetworkSpec, LogOptions, PingInfo};
 use crate::error::EngineError;
 use crate::transport::StreamConnector;
 
@@ -114,6 +115,15 @@ impl<C: StreamConnector> HttpEngineClient<C> {
         let _ = self.send_request(Method::POST, path, None).await?;
         Ok(())
     }
+
+    async fn post_json_body(&self, path: &str, payload: Value) -> Result<Value, EngineError> {
+        let raw = Bytes::from(serde_json::to_vec(&payload)?);
+        let (_, _, bytes) = self.send_request(Method::POST, path, Some(raw)).await?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
 }
 
 #[async_trait]
@@ -167,6 +177,16 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         let path = format!("/containers/{}/json", url_encode_segment(id.as_str()));
         let value = self.get_json(&path).await?;
         parse_container_inspect(&value, id)
+    }
+
+    async fn container_changes(
+        &self,
+        id: &ContainerId,
+    ) -> Result<Vec<WritableDiffEntry>, EngineError> {
+        let path = format!("/containers/{}/changes", url_encode_segment(id.as_str()));
+        let value = self.get_json(&path).await?;
+        let items = value.as_array().cloned().unwrap_or_default();
+        Ok(items.iter().filter_map(parse_diff_entry).collect())
     }
 
     async fn start_container(&self, id: &ContainerId) -> Result<(), EngineError> {
@@ -260,6 +280,28 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         Ok(items.iter().filter_map(parse_image_summary).collect())
     }
 
+    async fn inspect_image(&self, id: &ImageId) -> Result<ImageInspect, EngineError> {
+        let path = format!("/images/{}/json", url_encode_segment(&id.0));
+        let value = self.get_json(&path).await?;
+        parse_image_inspect(&value, id)
+    }
+
+    async fn image_history(&self, id: &ImageId) -> Result<Vec<ImageLayer>, EngineError> {
+        let path = format!("/images/{}/history", url_encode_segment(&id.0));
+        let value = self.get_json(&path).await?;
+        let items = value.as_array().cloned().unwrap_or_default();
+        Ok(items.iter().map(parse_image_layer).collect())
+    }
+
+    async fn pull_image(&self, image_ref: &str, platform: Option<&str>) -> Result<(), EngineError> {
+        let mut path = format!("/images/create?fromImage={}", url_encode_segment(image_ref));
+        if let Some(p) = platform.filter(|s| !s.trim().is_empty()) {
+            path.push_str(&format!("&platform={}", url_encode_segment(p.trim())));
+        }
+        let _ = self.send_request(Method::POST, &path, None).await?;
+        Ok(())
+    }
+
     async fn remove_image(&self, id: &ImageId, force: bool) -> Result<(), EngineError> {
         let path = format!("/images/{}?force={force}", url_encode_segment(&id.0));
         let _ = self.send_request(Method::DELETE, &path, None).await?;
@@ -276,6 +318,15 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         Ok(items.iter().filter_map(parse_volume_summary).collect())
     }
 
+    async fn create_volume(&self, name: &str, driver: &str) -> Result<VolumeSummary, EngineError> {
+        let payload = json!({
+            "Name": name,
+            "Driver": driver,
+        });
+        let value = self.post_json_body("/volumes/create", payload).await?;
+        Ok(parse_volume_summary(&value).unwrap_or_else(|| VolumeSummary::new(name, driver, "")))
+    }
+
     async fn remove_volume(&self, name: &str, force: bool) -> Result<(), EngineError> {
         let path = format!("/volumes/{}?force={force}", url_encode_segment(name));
         let _ = self.send_request(Method::DELETE, &path, None).await?;
@@ -286,6 +337,66 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         let value = self.get_json("/networks").await?;
         let items = value.as_array().cloned().unwrap_or_default();
         Ok(items.iter().filter_map(parse_network_summary).collect())
+    }
+
+    async fn create_network(&self, spec: CreateNetworkSpec) -> Result<NetworkId, EngineError> {
+        let mut payload = json!({
+            "Name": spec.name,
+            "Driver": spec.driver,
+            "Internal": spec.internal,
+            "EnableIPv6": spec.enable_ipv6,
+        });
+        if spec.subnet.is_some() || spec.gateway.is_some() {
+            let mut ipam_entry = serde_json::Map::new();
+            if let Some(sub) = spec.subnet.filter(|s| !s.trim().is_empty()) {
+                ipam_entry.insert("Subnet".to_string(), Value::String(sub));
+            }
+            if let Some(gw) = spec.gateway.filter(|s| !s.trim().is_empty()) {
+                ipam_entry.insert("Gateway".to_string(), Value::String(gw));
+            }
+            if !ipam_entry.is_empty()
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert(
+                    "IPAM".to_string(),
+                    json!({ "Config": [Value::Object(ipam_entry)] }),
+                );
+            }
+        }
+        let value = self.post_json_body("/networks/create", payload).await?;
+        let id = value
+            .get("Id")
+            .and_then(Value::as_str)
+            .unwrap_or(&spec.name)
+            .to_string();
+        Ok(NetworkId(id))
+    }
+
+    async fn connect_network(
+        &self,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        let path = format!("/networks/{}/connect", url_encode_segment(&network_id.0));
+        let _ = self
+            .post_json_body(&path, json!({ "Container": container_id.as_str() }))
+            .await?;
+        Ok(())
+    }
+
+    async fn disconnect_network(
+        &self,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        let path = format!("/networks/{}/disconnect", url_encode_segment(&network_id.0));
+        let _ = self
+            .post_json_body(
+                &path,
+                json!({ "Container": container_id.as_str(), "Force": false }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn remove_network(&self, id: &NetworkId) -> Result<(), EngineError> {
@@ -805,7 +916,129 @@ fn parse_network_summary(val: &Value) -> Option<NetworkSummary> {
             });
         }
     }
+    if let Some(containers) = val.get("Containers").and_then(Value::as_object) {
+        for (cid, info) in containers {
+            net.attached.push(AttachedEndpoint {
+                container_id: cid.clone(),
+                container_name: info
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(cid)
+                    .to_string(),
+                ipv4_address: info
+                    .get("IPv4Address")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                ipv6_address: info
+                    .get("IPv6Address")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                mac_address: info
+                    .get("MacAddress")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            });
+        }
+    }
     Some(net)
+}
+
+fn parse_diff_entry(val: &Value) -> Option<WritableDiffEntry> {
+    let path = val.get("Path").and_then(Value::as_str)?.to_string();
+    let kind = match val.get("Kind").and_then(Value::as_u64).unwrap_or(0) {
+        1 => WritableDiffKind::Added,
+        2 => WritableDiffKind::Deleted,
+        _ => WritableDiffKind::Modified,
+    };
+    Some(WritableDiffEntry { kind, path })
+}
+
+fn parse_image_inspect(val: &Value, id: &ImageId) -> Result<ImageInspect, EngineError> {
+    let summary = parse_image_summary(val)
+        .unwrap_or_else(|| ImageSummary::new(id.clone(), "<none>", "<none>", 0));
+    let mut inspect = ImageInspect::new(summary);
+    inspect.digest = val
+        .get("RepoDigests")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    inspect.os = val
+        .get("Os")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    inspect.architecture = val
+        .get("Architecture")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    inspect.author = val
+        .get("Author")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(cfg) = val.get("Config") {
+        inspect.working_dir = cfg
+            .get("WorkingDir")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(ep) = cfg.get("Entrypoint").and_then(Value::as_array) {
+            inspect.entrypoint = ep
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(cmd) = cfg.get("Cmd").and_then(Value::as_array) {
+            inspect.cmd = cmd
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(env) = cfg.get("Env").and_then(Value::as_array) {
+            inspect.env = env
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(ports) = cfg.get("ExposedPorts").and_then(Value::as_object) {
+            inspect.exposed_ports = ports.keys().cloned().collect();
+        }
+        if let Some(labels) = cfg.get("Labels").and_then(Value::as_object) {
+            for (k, v) in labels {
+                if let Some(vs) = v.as_str() {
+                    inspect.labels.insert(k.clone(), vs.to_string());
+                }
+            }
+        }
+    }
+    Ok(inspect)
+}
+
+fn parse_image_layer(val: &Value) -> ImageLayer {
+    ImageLayer {
+        digest: val
+            .get("Id")
+            .and_then(Value::as_str)
+            .unwrap_or("<missing>")
+            .to_string(),
+        instruction: val
+            .get("CreatedBy")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        size_bytes: val.get("Size").and_then(Value::as_u64).unwrap_or(0),
+        created_unix: val.get("Created").and_then(Value::as_i64).unwrap_or(0),
+    }
 }
 
 fn parse_disk_usage(val: &Value) -> StorageBreakdown {

@@ -3,10 +3,11 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use podpane_core::model::{
     ContainerId, ContainerInspect, ContainerMetricsSample, ContainerSummary, EngineEvent, ImageId,
-    ImageSummary, NetworkId, NetworkSummary, PruneDryRunPlan, RuntimeKind, StorageBreakdown,
-    VolumeSummary,
+    ImageInspect, ImageLayer, ImageSummary, NetworkId, NetworkSummary, PruneDryRunPlan,
+    RuntimeKind, StorageBreakdown, VolumeSummary, WritableDiffEntry,
 };
 use podpane_core::safety::{EngineOperation, WriteLockGuard, WriteLockMode};
+use podpane_platform::ssh::shell_escape;
 
 use crate::error::EngineError;
 
@@ -42,11 +43,25 @@ pub struct ExecResult {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateNetworkSpec {
+    pub name: String,
+    pub driver: String,
+    pub subnet: Option<String>,
+    pub gateway: Option<String>,
+    pub internal: bool,
+    pub enable_ipv6: bool,
+}
+
 #[async_trait]
 pub trait ContainerEngine: Send + Sync + std::fmt::Debug {
     async fn ping(&self) -> Result<PingInfo, EngineError>;
     async fn list_containers(&self, all: bool) -> Result<Vec<ContainerSummary>, EngineError>;
     async fn inspect_container(&self, id: &ContainerId) -> Result<ContainerInspect, EngineError>;
+    async fn container_changes(
+        &self,
+        id: &ContainerId,
+    ) -> Result<Vec<WritableDiffEntry>, EngineError>;
     async fn start_container(&self, id: &ContainerId) -> Result<(), EngineError>;
     async fn stop_container(
         &self,
@@ -72,10 +87,25 @@ pub trait ContainerEngine: Send + Sync + std::fmt::Debug {
     ) -> Result<ContainerMetricsSample, EngineError>;
     async fn stream_events(&self, limit: Option<usize>) -> Result<Vec<EngineEvent>, EngineError>;
     async fn list_images(&self) -> Result<Vec<ImageSummary>, EngineError>;
+    async fn inspect_image(&self, id: &ImageId) -> Result<ImageInspect, EngineError>;
+    async fn image_history(&self, id: &ImageId) -> Result<Vec<ImageLayer>, EngineError>;
+    async fn pull_image(&self, image_ref: &str, platform: Option<&str>) -> Result<(), EngineError>;
     async fn remove_image(&self, id: &ImageId, force: bool) -> Result<(), EngineError>;
     async fn list_volumes(&self) -> Result<Vec<VolumeSummary>, EngineError>;
+    async fn create_volume(&self, name: &str, driver: &str) -> Result<VolumeSummary, EngineError>;
     async fn remove_volume(&self, name: &str, force: bool) -> Result<(), EngineError>;
     async fn list_networks(&self) -> Result<Vec<NetworkSummary>, EngineError>;
+    async fn create_network(&self, spec: CreateNetworkSpec) -> Result<NetworkId, EngineError>;
+    async fn connect_network(
+        &self,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError>;
+    async fn disconnect_network(
+        &self,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError>;
     async fn remove_network(&self, id: &NetworkId) -> Result<(), EngineError>;
     async fn disk_usage(&self) -> Result<StorageBreakdown, EngineError>;
     async fn prune_dry_run(&self) -> Result<PruneDryRunPlan, EngineError>;
@@ -163,6 +193,14 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
         self.inner.inspect_container(id).await
     }
 
+    async fn container_changes(
+        &self,
+        id: &ContainerId,
+    ) -> Result<Vec<WritableDiffEntry>, EngineError> {
+        self.authorize(EngineOperation::Inspect)?;
+        self.inner.container_changes(id).await
+    }
+
     async fn start_container(&self, id: &ContainerId) -> Result<(), EngineError> {
         self.authorize(EngineOperation::ContainerStart)?;
         self.inner.start_container(id).await
@@ -224,6 +262,21 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
         self.inner.list_images().await
     }
 
+    async fn inspect_image(&self, id: &ImageId) -> Result<ImageInspect, EngineError> {
+        self.authorize(EngineOperation::Inspect)?;
+        self.inner.inspect_image(id).await
+    }
+
+    async fn image_history(&self, id: &ImageId) -> Result<Vec<ImageLayer>, EngineError> {
+        self.authorize(EngineOperation::Inspect)?;
+        self.inner.image_history(id).await
+    }
+
+    async fn pull_image(&self, image_ref: &str, platform: Option<&str>) -> Result<(), EngineError> {
+        self.authorize(EngineOperation::ImagePull)?;
+        self.inner.pull_image(image_ref, platform).await
+    }
+
     async fn remove_image(&self, id: &ImageId, force: bool) -> Result<(), EngineError> {
         self.authorize(EngineOperation::ImageRemove)?;
         self.inner.remove_image(id, force).await
@@ -234,6 +287,11 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
         self.inner.list_volumes().await
     }
 
+    async fn create_volume(&self, name: &str, driver: &str) -> Result<VolumeSummary, EngineError> {
+        self.authorize(EngineOperation::VolumeCreate)?;
+        self.inner.create_volume(name, driver).await
+    }
+
     async fn remove_volume(&self, name: &str, force: bool) -> Result<(), EngineError> {
         self.authorize(EngineOperation::VolumeRemove)?;
         self.inner.remove_volume(name, force).await
@@ -242,6 +300,31 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
     async fn list_networks(&self) -> Result<Vec<NetworkSummary>, EngineError> {
         self.authorize(EngineOperation::ListResources)?;
         self.inner.list_networks().await
+    }
+
+    async fn create_network(&self, spec: CreateNetworkSpec) -> Result<NetworkId, EngineError> {
+        self.authorize(EngineOperation::NetworkCreate)?;
+        self.inner.create_network(spec).await
+    }
+
+    async fn connect_network(
+        &self,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        self.authorize(EngineOperation::NetworkConnect)?;
+        self.inner.connect_network(network_id, container_id).await
+    }
+
+    async fn disconnect_network(
+        &self,
+        network_id: &NetworkId,
+        container_id: &ContainerId,
+    ) -> Result<(), EngineError> {
+        self.authorize(EngineOperation::NetworkDisconnect)?;
+        self.inner
+            .disconnect_network(network_id, container_id)
+            .await
     }
 
     async fn remove_network(&self, id: &NetworkId) -> Result<(), EngineError> {
@@ -262,5 +345,77 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
     async fn execute_prune(&self) -> Result<u64, EngineError> {
         self.authorize(EngineOperation::ExecutePrune)?;
         self.inner.execute_prune().await
+    }
+}
+
+pub fn reconstruct_run_command(inspect: &ContainerInspect, runtime: RuntimeKind) -> String {
+    let bin = match runtime {
+        RuntimeKind::Docker => "docker",
+        RuntimeKind::PodmanRootful | RuntimeKind::PodmanRootless => "podman",
+    };
+    let mut parts = vec![
+        bin.to_string(),
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        shell_escape(&inspect.summary.name),
+    ];
+
+    if !inspect.restart_policy.is_empty() && inspect.restart_policy != "no" {
+        parts.push("--restart".to_string());
+        parts.push(shell_escape(&inspect.restart_policy));
+    }
+
+    for port in &inspect.summary.ports {
+        parts.push("-p".to_string());
+        let mapping = match &port.host_ip {
+            Some(ip) if !ip.is_empty() && ip != "0.0.0.0" => {
+                format!(
+                    "{ip}:{}:{}/{}",
+                    port.host_port, port.container_port, port.protocol
+                )
+            }
+            _ => format!(
+                "{}:{}/{}",
+                port.host_port, port.container_port, port.protocol
+            ),
+        };
+        parts.push(shell_escape(&mapping));
+    }
+
+    for mount in &inspect.mounts {
+        parts.push("-v".to_string());
+        let spec = if mount.read_only {
+            format!("{}:{}:ro", mount.source, mount.destination)
+        } else {
+            format!("{}:{}", mount.source, mount.destination)
+        };
+        parts.push(shell_escape(&spec));
+    }
+
+    for (key, value) in &inspect.env {
+        parts.push("-e".to_string());
+        parts.push(shell_escape(&format!("{key}={value}")));
+    }
+
+    parts.push(shell_escape(&inspect.summary.image));
+    for arg in &inspect.command {
+        parts.push(shell_escape(arg));
+    }
+    parts.join(" ")
+}
+
+pub fn ssh_port_forward_command(
+    user: &str,
+    hostname: &str,
+    ssh_port: u16,
+    local_port: u16,
+    remote_port: u16,
+) -> String {
+    let target = shell_escape(&format!("{user}@{hostname}"));
+    if ssh_port == 22 {
+        format!("ssh -N -L 127.0.0.1:{local_port}:127.0.0.1:{remote_port} {target}")
+    } else {
+        format!("ssh -N -p {ssh_port} -L 127.0.0.1:{local_port}:127.0.0.1:{remote_port} {target}")
     }
 }

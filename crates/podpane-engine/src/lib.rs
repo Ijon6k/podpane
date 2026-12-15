@@ -9,7 +9,10 @@ pub mod pty;
 pub mod ssh;
 pub mod transport;
 
-pub use client::{ContainerEngine, ExecResult, GuardedEngine, LogOptions, PingInfo};
+pub use client::{
+    ContainerEngine, CreateNetworkSpec, ExecResult, GuardedEngine, LogOptions, PingInfo,
+    reconstruct_run_command, ssh_port_forward_command,
+};
 pub use doctor::diagnose_error;
 pub use error::EngineError;
 pub use http_engine::{HttpEngineClient, demux_docker_logs, parse_event_line};
