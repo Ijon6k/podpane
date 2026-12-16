@@ -90,20 +90,37 @@ pub fn render_about_updates(
                                 .child(
                                     PaneButton::new(
                                         "settings-check-updates-btn",
-                                        "Check for Updates",
+                                        if state.update_checking {
+                                            "Checking..."
+                                        } else {
+                                            "Check for Updates"
+                                        },
                                     )
                                     .primary()
                                     .compact_height()
+                                    .disabled(state.update_checking)
                                     .icon(IconName::RotateCw)
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
-                                            this.state.update(cx, |s, _| {
-                                                s.check_for_updates_manual();
-                                            });
-                                            cx.notify();
+                                            this.trigger_update_check(cx);
                                         },
                                     )),
-                                ),
+                                )
+                                .children(state.latest_release_url.clone().map(|url| {
+                                    PaneButton::new("about-download-update-btn", "Download Update")
+                                        .secondary()
+                                        .compact_height()
+                                        .icon(IconName::Download)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            open_url_or_copy(
+                                                &url,
+                                                "Opened release download page",
+                                                &this.state,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                })),
                         ),
                 )
                 .child(setting_toggle_row(
@@ -145,7 +162,7 @@ pub fn render_about_updates(
                                         .text_size(px(12.5))
                                         .font_family("JetBrains Mono")
                                         .text_color(tokens.text_primary)
-                                        .child("github.com/podpane/podpane"),
+                                        .child("github.com/ijon6k/podpane"),
                                 ),
                         )
                         .child(
@@ -158,7 +175,7 @@ pub fn render_about_updates(
                                         .compact_height()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             open_url_or_copy(
-                                                "https://github.com/podpane/podpane/issues/new",
+                                                "https://github.com/ijon6k/podpane/issues/new",
                                                 "Opened GitHub issue page",
                                                 &this.state,
                                                 cx,
@@ -173,7 +190,7 @@ pub fn render_about_updates(
                                         .icon(IconName::ExternalLink)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             open_url_or_copy(
-                                                "https://github.com/podpane/podpane",
+                                                "https://github.com/ijon6k/podpane",
                                                 "Opened Podpane repository",
                                                 &this.state,
                                                 cx,

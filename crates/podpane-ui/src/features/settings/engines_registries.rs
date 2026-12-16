@@ -9,8 +9,6 @@ use crate::overlays::OverlayInputs;
 use crate::state::AppState;
 use crate::theme::PodpaneThemeExt;
 
-use super::setting_toggle_row;
-
 pub fn render_engines_registries(
     state: &AppState,
     inputs: &OverlayInputs,
@@ -27,53 +25,6 @@ pub fn render_engines_registries(
         .flex()
         .flex_col()
         .gap(px(14.0))
-        .child(
-            SectionCard::new("Engine Auto-Discovery")
-                .child(setting_toggle_row(
-                    "engine-disc-local",
-                    "Local Unix Socket / Windows Named Pipe",
-                    "Probe standard Docker & Podman sockets on the local machine.",
-                    engines.discover_local_socket,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |s, _| {
-                            s.settings.engines.discover_local_socket =
-                                !s.settings.engines.discover_local_socket;
-                            s.persist_settings();
-                        });
-                        cx.notify();
-                    }),
-                    cx,
-                ))
-                .child(setting_toggle_row(
-                    "engine-disc-wsl",
-                    "WSL2 Distributions (Windows)",
-                    "Detect Linux sockets and Podman systemd inside running WSL2 distros.",
-                    engines.discover_wsl,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |s, _| {
-                            s.settings.engines.discover_wsl = !s.settings.engines.discover_wsl;
-                            s.persist_settings();
-                        });
-                        cx.notify();
-                    }),
-                    cx,
-                ))
-                .child(setting_toggle_row(
-                    "engine-disc-macos",
-                    "OrbStack / Colima / Lima / Podman Machine (macOS)",
-                    "Discover macOS VM socket endpoints automatically.",
-                    engines.discover_macos_vms,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |s, _| {
-                            s.settings.engines.discover_macos_vms =
-                                !s.settings.engines.discover_macos_vms;
-                            s.persist_settings();
-                        });
-                        cx.notify();
-                    }),
-                    cx,
-                )),
-        )
         .child(
             SectionCard::new("OCI Container Registries")
                 .header_right(StatusBadge::new("Secrets in OS Keyring", BadgeTone::Green))

@@ -4,7 +4,7 @@ use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     TestSupportExt as _, div, px,
 };
-use podpane_core::model::{HostStatus, HostTransport};
+use podpane_core::model::{HostStatus, HostTransport, RuntimeKind};
 
 use crate::components::{NavItem, StatusDot, StatusTone};
 use crate::icons::lucide_icon;
@@ -33,8 +33,13 @@ pub fn render_sidebar(
                 HostTransport::WslDistro { .. } => "WSL2",
                 HostTransport::RemoteSsh { .. } => "Remote SSH",
             };
+            let runtime_tag = match host.runtime {
+                RuntimeKind::PodmanRootless => " · Rootless Podman",
+                RuntimeKind::PodmanRootful => " · Podman",
+                RuntimeKind::Docker => "",
+            };
             let runtime_ver = host.runtime_version.as_deref().unwrap_or("Ready");
-            let sub = format!("{transport_label} · {runtime_ver}");
+            let sub = format!("{transport_label}{runtime_tag} · {runtime_ver}");
             let icon = if host.is_remote_ssh() {
                 IconName::Server
             } else {
@@ -77,6 +82,7 @@ pub fn render_sidebar(
                 .items_center()
                 .when(collapsed, |this| this.justify_center())
                 .when(!collapsed, |this| this.gap(px(8.0)))
+                .cursor_pointer()
                 .hover(|s| s.bg(tokens.bg_hover))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |s, _| {

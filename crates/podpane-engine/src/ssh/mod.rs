@@ -15,5 +15,5 @@ pub use known_hosts::{
     HostKeyStatus, compute_sha256_fingerprint, trust_and_save_host_key, verify_known_hosts_file,
     verify_known_hosts_str,
 };
-pub use session::{SshConnectConfig, SshReconnectPolicy, SshSession};
+pub use session::{SshConnectConfig, SshReconnectPolicy, SshRuntimeCredentials, SshSession};
 pub use tunnel::{PortForwardSpec, TunnelRegistry};

@@ -73,6 +73,55 @@ pub fn render_import_theme_modal(
                                         .gap(px(6.0))
                                         .child(
                                             PaneButton::new(
+                                                "import-theme-browse-btn",
+                                                "Browse .json...",
+                                            )
+                                            .secondary()
+                                            .compact_height()
+                                            .icon(IconName::FolderOpen)
+                                            .on_click(cx.listener(|_this, _, _, cx| {
+                                                let rx = cx.prompt_for_paths(
+                                                    gpui_kit::PathPromptOptions {
+                                                        files: true,
+                                                        directories: false,
+                                                        multiple: false,
+                                                        prompt: Some(
+                                                            "Select Podpane Theme JSON".into(),
+                                                        ),
+                                                    },
+                                                );
+                                                cx.spawn(async move |this, cx| {
+                                                    if let Ok(Ok(Some(paths))) = rx.await
+                                                        && let Some(path) = paths.into_iter().next()
+                                                    {
+                                                        let _ = this.update(cx, |app_root, cx| {
+                                                            match std::fs::read(&path) {
+                                                                Ok(bytes) if bytes.len() <= 256 * 1024 => {
+                                                                    let raw = String::from_utf8_lossy(&bytes).into_owned();
+                                                                    app_root.state.update(cx, |s, _| {
+                                                                        s.validate_theme_import_draft(&raw);
+                                                                    });
+                                                                }
+                                                                Ok(_) => {
+                                                                    app_root.state.update(cx, |s, _| {
+                                                                        s.status_notice = Some("Theme JSON exceeds 256 KB limit".to_string());
+                                                                    });
+                                                                }
+                                                                Err(err) => {
+                                                                    app_root.state.update(cx, |s, _| {
+                                                                        s.status_notice = Some(format!("Failed to read theme file: {err}"));
+                                                                    });
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                            })),
+                                        )
+                                        .child(
+                                            PaneButton::new(
                                                 "import-theme-sample-valid",
                                                 "Valid Preset",
                                             )

@@ -40,8 +40,10 @@ pub fn diagnose_error(
                 .with_retryable(true);
             }
 
-            if probe.podman_socket_path.is_none()
-                && (endpoint_lower.contains("podman.sock") || lower.contains("podman"))
+            if probe.preferred_socket().is_none()
+                && (probe.podman_installed
+                    || endpoint_lower.contains("podman.sock")
+                    || lower.contains("podman"))
             {
                 return DiagnosticError::new(
                     "WSL_PODMAN_SOCKET_INACTIVE",

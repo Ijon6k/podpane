@@ -1,28 +1,36 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use podpane_core::model::{
-    ContainerId, ContainerInspect, ContainerSummary, DiagnosticError, HostId, HostProfile,
-    HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect, ImageLayer, ImageSummary,
-    LingerStatus, NetworkId, NetworkSummary, PodId, PodSummary, QuadletUnit, RuntimeKind,
+    ContainerId, ContainerInspect, ContainerState, ContainerSummary, DiagnosticError,
+    DiskUsageCategory, EngineEvent, HostId, HostProfile, HostStatus, HostTelemetry, HostTransport,
+    ImageId, ImageInspect, ImageLayer, ImageSummary, LingerStatus, NetworkId, NetworkSummary,
+    PodId, PodSummary, ProcessEntry, QuadletUnit, RuntimeKind, SshAuthMethod, StorageBreakdown,
     VolumeSummary, WritableDiffEntry,
 };
 use podpane_core::safety::WriteLockMode;
-use podpane_platform::keyring::{CredentialStore, NativeKeyringStore};
+use podpane_platform::keyring::{
+    CredentialStore, NativeKeyringStore, ssh_passphrase_account, ssh_password_account,
+};
+use podpane_platform::ssh::expand_tilde_path;
 use podpane_platform::wsl::{probe_wsl_systemd_and_sockets, start_distro, stop_distro};
 use tokio::runtime::{Builder, Runtime};
 
-use crate::client::{ContainerEngine, CreateNetworkSpec, GuardedEngine, LogOptions};
+use crate::client::{ContainerEngine, CreateNetworkSpec, ExecResult, GuardedEngine, LogOptions};
 use crate::doctor::diagnose_error;
 use crate::error::EngineError;
 use crate::http_engine::HttpEngineClient;
 use crate::podman::{CreatePodSpec, PodAction, PodmanEngine};
 use crate::pty::SessionMultiplexer;
 use crate::ssh::known_hosts::{default_known_hosts_path, trust_and_save_host_key};
-use crate::ssh::session::{SshConnectConfig, SshJumpTarget, SshSession};
+use crate::ssh::session::{SshConnectConfig, SshJumpTarget, SshRuntimeCredentials, SshSession};
 use crate::ssh::tunnel::TunnelRegistry;
-use crate::transport::{SshSocketConnector, WslRelayConnector};
+use crate::transport::{
+    SshSocketConnector, WslRelayConnector,
+    ssh::{RemoteSocketProbe, probe_remote_socket},
+};
+use crate::updater::{GITHUB_RELEASES_LATEST_URL, UpdateCheckOutcome, fetch_latest_release};
 
 #[derive(Debug, Clone)]
 pub struct HostSnapshot {
@@ -38,7 +46,11 @@ pub struct HostSnapshot {
     pub quadlets: Vec<QuadletUnit>,
     pub linger_status: LingerStatus,
     pub telemetry: HostTelemetry,
+    pub storage_breakdown: StorageBreakdown,
+    pub top_processes: Vec<ProcessEntry>,
+    pub engine_events: Vec<EngineEvent>,
     pub diagnostic: Option<DiagnosticError>,
+    pub resolved_socket_path: Option<String>,
 }
 
 pub trait EngineBackend: ContainerEngine + PodmanEngine {}
@@ -60,7 +72,11 @@ pub struct HostKeyPromptInfo {
 pub struct EngineManager {
     runtime: Runtime,
     locks: Mutex<HashMap<HostId, Arc<RwLock<WriteLockMode>>>>,
+    cached_engines: tokio::sync::Mutex<HashMap<HostId, Arc<dyn EngineBackend>>>,
     ssh_sessions: tokio::sync::Mutex<HashMap<HostId, Arc<SshSession>>>,
+    ephemeral_ssh_creds: Mutex<HashMap<HostId, SshRuntimeCredentials>>,
+    resolved_wsl_sockets: Mutex<HashMap<HostId, (String, RuntimeKind)>>,
+    resolved_ssh_sockets: Mutex<HashMap<HostId, (String, RuntimeKind)>>,
     pub tunnels: Mutex<TunnelRegistry>,
     pub multiplexer: Mutex<SessionMultiplexer>,
     pub lock_on_host_switch: bool,
@@ -79,7 +95,11 @@ impl EngineManager {
         Ok(Self {
             runtime,
             locks: Mutex::new(HashMap::new()),
+            cached_engines: tokio::sync::Mutex::new(HashMap::new()),
             ssh_sessions: tokio::sync::Mutex::new(HashMap::new()),
+            ephemeral_ssh_creds: Mutex::new(HashMap::new()),
+            resolved_wsl_sockets: Mutex::new(HashMap::new()),
+            resolved_ssh_sockets: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(TunnelRegistry::new()),
             multiplexer: Mutex::new(SessionMultiplexer::default()),
             lock_on_host_switch: true,
@@ -128,7 +148,18 @@ impl EngineManager {
     pub fn probe_and_snapshot(&self, profile: &HostProfile) -> HostSnapshot {
         let lock = self.write_lock_for_host(profile);
         let profile = profile.clone();
-        let timeout_secs = self.op_timeout_secs.max(3);
+        let timeout_secs = match &profile.transport {
+            HostTransport::WslDistro { .. } | HostTransport::RemoteSsh { .. } => {
+                self.op_timeout_secs.max(30)
+            }
+            _ => self.op_timeout_secs.max(10),
+        };
+        tracing::info!(
+            host_id = %profile.id.as_str(),
+            host = %profile.label,
+            timeout_secs,
+            "probing host snapshot"
+        );
         self.runtime.block_on(async move {
             match tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
@@ -138,6 +169,12 @@ impl EngineManager {
             {
                 Ok(snapshot) => snapshot,
                 Err(_) => {
+                    tracing::warn!(
+                        host_id = %profile.id.as_str(),
+                        host = %profile.label,
+                        timeout_secs,
+                        "host probe timed out"
+                    );
                     let endpoint = endpoint_string(&profile.transport);
                     let ssh_user = match &profile.transport {
                         HostTransport::RemoteSsh { user, .. } => Some(user.as_str()),
@@ -165,7 +202,11 @@ impl EngineManager {
                         quadlets: Vec::new(),
                         linger_status: LingerStatus::Unknown,
                         telemetry: HostTelemetry::default(),
+                        storage_breakdown: StorageBreakdown::default(),
+                        top_processes: Vec::new(),
+                        engine_events: Vec::new(),
                         diagnostic: Some(diag),
+                        resolved_socket_path: None,
                     }
                 }
             }
@@ -488,13 +529,230 @@ impl EngineManager {
         })
     }
 
+    pub fn remove_host_resources(&self, host_id: &HostId) {
+        self.runtime.block_on(async {
+            self.cached_engines.lock().await.remove(host_id);
+            self.ssh_sessions.lock().await.remove(host_id);
+        });
+        if let Ok(mut guard) = self.ephemeral_ssh_creds.lock() {
+            guard.remove(host_id);
+        }
+        if let Ok(mut guard) = self.resolved_wsl_sockets.lock() {
+            guard.remove(host_id);
+        }
+        if let Ok(mut guard) = self.resolved_ssh_sockets.lock() {
+            guard.remove(host_id);
+        }
+        if let Ok(mut guard) = self.locks.lock() {
+            guard.remove(host_id);
+        }
+    }
+
+    pub fn set_ssh_credentials(
+        &self,
+        host_id: &HostId,
+        host_alias: &str,
+        identity_file: Option<&Path>,
+        creds: SshRuntimeCredentials,
+        persist_keyring: bool,
+    ) -> Result<(), EngineError> {
+        self.runtime.block_on(async {
+            self.cached_engines.lock().await.remove(host_id);
+            self.ssh_sessions.lock().await.remove(host_id);
+        });
+
+        if persist_keyring {
+            let store = NativeKeyringStore::new();
+            if let Some(pp) = creds.passphrase.as_ref().filter(|s| !s.is_empty())
+                && let Some(id_path) = identity_file
+            {
+                let expanded = expand_tilde_path(&id_path.to_string_lossy());
+                store
+                    .set_secret(
+                        &ssh_passphrase_account(&format!("passphrase:{}", expanded.display())),
+                        pp.as_str(),
+                    )
+                    .map_err(|e| EngineError::AuthFailed(format!("OS Keychain error: {e}")))?;
+            }
+            if let Some(pw) = creds.password.as_ref().filter(|s| !s.is_empty()) {
+                store
+                    .set_secret(&ssh_password_account(host_alias), pw.as_str())
+                    .map_err(|e| EngineError::AuthFailed(format!("OS Keychain error: {e}")))?;
+            }
+            if let Ok(mut guard) = self.ephemeral_ssh_creds.lock() {
+                guard.remove(host_id);
+            }
+        } else if let Ok(mut guard) = self.ephemeral_ssh_creds.lock() {
+            guard.insert(host_id.clone(), creds);
+        }
+
+        Ok(())
+    }
+
+    pub fn has_ephemeral_credentials(&self, host_id: &HostId) -> bool {
+        self.ephemeral_ssh_creds
+            .lock()
+            .map(|guard| guard.contains_key(host_id))
+            .unwrap_or(false)
+    }
+
     pub fn test_ssh_connection(&self, profile: &HostProfile) -> Result<u32, EngineError> {
-        let lock = self.write_lock_for_host(profile);
-        let profile = profile.clone();
+        self.test_ssh_connection_with_creds(profile, SshRuntimeCredentials::default())
+    }
+
+    pub fn test_ssh_connection_with_creds(
+        &self,
+        profile: &HostProfile,
+        creds: SshRuntimeCredentials,
+    ) -> Result<u32, EngineError> {
+        let HostTransport::RemoteSsh {
+            alias,
+            hostname,
+            port,
+            user,
+            auth_method,
+            identity_file,
+            proxy_jump,
+            socket_path,
+        } = &profile.transport
+        else {
+            return Err(EngineError::Transport(
+                "test_ssh_connection requires RemoteSsh transport".to_string(),
+            ));
+        };
+
+        let cfg = build_ssh_connect_config(
+            alias,
+            hostname,
+            *port,
+            user,
+            creds.method,
+            identity_file.as_deref(),
+            proxy_jump.as_deref(),
+        );
+        let _ = auth_method;
+        let explicit_socket = socket_path.clone();
+        let runtime_kind = profile.runtime;
+        let ssh_user = user.clone();
+        let host_label = profile.label.clone();
+        let timeout_secs = self.op_timeout_secs.max(30);
+
         self.runtime.block_on(async move {
-            let engine = self.build_guarded_engine(&profile, lock).await?;
-            let ping = engine.ping().await?;
-            Ok(ping.rtt_ms)
+            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async move {
+                let keyring = NativeKeyringStore::new();
+                let session =
+                    Arc::new(SshSession::connect(cfg, Some(&keyring), Some(creds)).await?);
+                let (remote_sock, effective_rt) = match explicit_socket {
+                    Some(sock) => (sock, runtime_kind),
+                    None => match probe_remote_socket(&session).await {
+                        RemoteSocketProbe::Accessible { path, runtime } => (path, runtime),
+                        RemoteSocketProbe::PermissionDenied { path, .. } => {
+                            return Err(EngineError::Transport(format!(
+                                "Permission denied accessing {path} on remote host (add user '{ssh_user}' to docker group: sudo usermod -aG docker {ssh_user})"
+                            )));
+                        }
+                        RemoteSocketProbe::NotFound => {
+                            ("/var/run/docker.sock".to_string(), runtime_kind)
+                        }
+                    },
+                };
+                tracing::info!(host = %host_label, socket = %remote_sock, runtime = ?effective_rt, "testing SSH engine socket");
+                let prefer_podman = !matches!(effective_rt, RuntimeKind::Docker);
+                let connector = SshSocketConnector::new(session, remote_sock, prefer_podman);
+                let http = HttpEngineClient::new(connector, effective_rt);
+                let ping = http.ping().await?;
+                Ok(ping.rtt_ms)
+            })
+            .await
+            .map_err(|_| {
+                EngineError::Ssh(format!(
+                    "SSH connection test timed out after {timeout_secs}s"
+                ))
+            })?
+        })
+    }
+
+    pub fn exec_host_command(
+        &self,
+        profile: &HostProfile,
+        command: &str,
+    ) -> Result<ExecResult, EngineError> {
+        let profile = profile.clone();
+        let cmd = command.to_string();
+        let timeout_secs = self.op_timeout_secs.max(3);
+        self.runtime.block_on(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async move {
+                match &profile.transport {
+                    HostTransport::WslDistro { distro_name, .. } => {
+                        use tokio::io::AsyncWriteExt as _;
+
+                        let mut child = tokio::process::Command::new("wsl.exe");
+                        #[cfg(windows)]
+                        child.creation_flags(0x0800_0000);
+                        let mut spawned = child
+                            .args(["-d", distro_name, "-e", "sh", "-s"])
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .map_err(|e| {
+                                EngineError::Transport(format!("failed to run wsl command: {e}"))
+                            })?;
+                        if let Some(mut stdin) = spawned.stdin.take() {
+                            let clean = cmd.replace('\r', "");
+                            let _ = stdin.write_all(clean.as_bytes()).await;
+                            if !clean.ends_with('\n') {
+                                let _ = stdin.write_all(b"\n").await;
+                            }
+                        }
+                        let out = spawned.wait_with_output().await.map_err(|e| {
+                            EngineError::Transport(format!("failed to read wsl output: {e}"))
+                        })?;
+                        Ok(output_to_exec_result(out))
+                    }
+                    HostTransport::RemoteSsh { .. } => {
+                        let session = {
+                            let guard = self.ssh_sessions.lock().await;
+                            guard.get(&profile.id).cloned()
+                        }
+                        .ok_or_else(|| {
+                            EngineError::Ssh(
+                                "SSH session is not connected yet; retry host connection first"
+                                    .to_string(),
+                            )
+                        })?;
+                        session.exec_command(&cmd).await
+                    }
+                    #[cfg(unix)]
+                    HostTransport::LocalUnixSocket { .. } => {
+                        let out = tokio::process::Command::new("sh")
+                            .args(["-lc", &cmd])
+                            .output()
+                            .await
+                            .map_err(|e| {
+                                EngineError::Transport(format!("failed to run local command: {e}"))
+                            })?;
+                        Ok(output_to_exec_result(out))
+                    }
+                    #[cfg(windows)]
+                    HostTransport::WindowsNamedPipe { .. } => {
+                        let mut proc = tokio::process::Command::new("cmd.exe");
+                        proc.creation_flags(0x0800_0000);
+                        let out = proc.args(["/C", &cmd]).output().await.map_err(|e| {
+                            EngineError::Transport(format!("failed to run local command: {e}"))
+                        })?;
+                        Ok(output_to_exec_result(out))
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(EngineError::Transport(
+                        "command execution unavailable for this transport".to_string(),
+                    )),
+                }
+            })
+            .await
+            .map_err(|_| {
+                EngineError::Transport(format!("Command timed out after {timeout_secs}s"))
+            })?
         })
     }
 
@@ -512,37 +770,181 @@ impl EngineManager {
         Ok(path)
     }
 
+    pub fn check_latest_release(&self) -> Result<UpdateCheckOutcome, EngineError> {
+        self.runtime.block_on(fetch_latest_release(
+            GITHUB_RELEASES_LATEST_URL,
+            podpane_core::APP_VERSION,
+        ))
+    }
+
     async fn probe_and_snapshot_async(
         &self,
         profile: &HostProfile,
         lock: Arc<RwLock<WriteLockMode>>,
     ) -> HostSnapshot {
-        let endpoint = endpoint_string(&profile.transport);
+        let mut effective_profile = profile.clone();
+        let mut resolved_socket_path = None;
+        let has_cached_engine = self.cached_engines.lock().await.contains_key(&profile.id);
         let wsl_probe = if let HostTransport::WslDistro { distro_name, .. } = &profile.transport {
-            probe_wsl_systemd_and_sockets(distro_name).ok()
+            let cached_sock = if has_cached_engine {
+                self.resolved_wsl_sockets
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(&profile.id).cloned())
+            } else {
+                None
+            };
+
+            if let Some((sock_owned, detected_runtime)) = cached_sock {
+                effective_profile.runtime = detected_runtime;
+                effective_profile.transport = HostTransport::WslDistro {
+                    distro_name: distro_name.clone(),
+                    socket_path: sock_owned.clone(),
+                };
+                resolved_socket_path = Some(sock_owned);
+                None
+            } else {
+                let distro_for_probe = distro_name.clone();
+                let probe_res = tokio::task::spawn_blocking(move || {
+                    probe_wsl_systemd_and_sockets(&distro_for_probe)
+                })
+                .await
+                .map_err(|e| EngineError::Transport(format!("WSL probe task failed: {e}")))
+                .and_then(|res| {
+                    res.map_err(|e| EngineError::Transport(format!("WSL probe failed: {e}")))
+                });
+
+                match probe_res {
+                    Ok(p) => {
+                        if let Some((sock, detected_runtime)) = p.preferred_socket() {
+                            let sock_owned = sock.to_string();
+                            effective_profile.runtime = detected_runtime;
+                            effective_profile.transport = HostTransport::WslDistro {
+                                distro_name: distro_name.clone(),
+                                socket_path: sock_owned.clone(),
+                            };
+                            resolved_socket_path = Some(sock_owned.clone());
+                            if let Ok(mut cache) = self.resolved_wsl_sockets.lock() {
+                                cache.insert(profile.id.clone(), (sock_owned, detected_runtime));
+                            }
+                            Some(p)
+                        } else {
+                            // Probe proved no accessible socket exists (or symlink permission denied).
+                            // Do not attempt /var/run/docker.sock; surface SocketInactive / Diagnostic immediately.
+                            if let Ok(mut cache) = self.resolved_wsl_sockets.lock() {
+                                cache.remove(&profile.id);
+                            }
+                            self.cached_engines.lock().await.remove(&profile.id);
+                            let endpoint = endpoint_string(&effective_profile.transport);
+                            let raw_msg = if !p.systemd_enabled {
+                                "WSL2 systemd boot is disabled in /etc/wsl.conf"
+                            } else if p.podman_installed {
+                                "No accessible container socket found; podman user socket is inactive"
+                            } else {
+                                "No accessible container socket found in WSL2 distro"
+                            };
+                            let diag = diagnose_error(
+                                &effective_profile.label,
+                                &endpoint,
+                                raw_msg,
+                                Some(&p),
+                                None,
+                            );
+                            let status = if p.systemd_enabled {
+                                HostStatus::SocketInactive
+                            } else {
+                                HostStatus::Error(diag.clone())
+                            };
+                            return HostSnapshot {
+                                host_id: effective_profile.id.clone(),
+                                status,
+                                runtime: if p.podman_installed {
+                                    RuntimeKind::PodmanRootless
+                                } else {
+                                    effective_profile.runtime
+                                },
+                                runtime_version: effective_profile.runtime_version.clone(),
+                                containers: Vec::new(),
+                                images: Vec::new(),
+                                volumes: Vec::new(),
+                                networks: Vec::new(),
+                                pods: Vec::new(),
+                                quadlets: Vec::new(),
+                                linger_status: LingerStatus::Unknown,
+                                telemetry: HostTelemetry::default(),
+                                storage_breakdown: StorageBreakdown::default(),
+                                top_processes: Vec::new(),
+                                engine_events: Vec::new(),
+                                diagnostic: Some(diag),
+                                resolved_socket_path: None,
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut cache) = self.resolved_wsl_sockets.lock() {
+                            cache.remove(&profile.id);
+                        }
+                        self.cached_engines.lock().await.remove(&profile.id);
+                        let endpoint = endpoint_string(&effective_profile.transport);
+                        let diag = diagnose_error(
+                            &effective_profile.label,
+                            &endpoint,
+                            &err.to_string(),
+                            None,
+                            None,
+                        );
+                        return HostSnapshot {
+                            host_id: effective_profile.id.clone(),
+                            status: HostStatus::Error(diag.clone()),
+                            runtime: effective_profile.runtime,
+                            runtime_version: effective_profile.runtime_version.clone(),
+                            containers: Vec::new(),
+                            images: Vec::new(),
+                            volumes: Vec::new(),
+                            networks: Vec::new(),
+                            pods: Vec::new(),
+                            quadlets: Vec::new(),
+                            linger_status: LingerStatus::Unknown,
+                            telemetry: HostTelemetry::default(),
+                            storage_breakdown: StorageBreakdown::default(),
+                            top_processes: Vec::new(),
+                            engine_events: Vec::new(),
+                            diagnostic: Some(diag),
+                            resolved_socket_path: None,
+                        };
+                    }
+                }
+            }
         } else {
             None
         };
-        let ssh_user = match &profile.transport {
+        let endpoint = endpoint_string(&effective_profile.transport);
+        let ssh_user = match &effective_profile.transport {
             HostTransport::RemoteSsh { user, .. } => Some(user.as_str()),
             _ => None,
         };
 
-        let engine = match self.build_guarded_engine(profile, lock).await {
+        let engine = match self.build_guarded_engine(&effective_profile, lock).await {
             Ok(engine) => engine,
             Err(err) => {
+                tracing::warn!(
+                    host = %effective_profile.label,
+                    endpoint = %endpoint,
+                    error = %err,
+                    "host engine ping failed"
+                );
                 let diag = diagnose_error(
-                    &profile.label,
+                    &effective_profile.label,
                     &endpoint,
                     &err.to_string(),
                     wsl_probe.as_ref(),
                     ssh_user,
                 );
                 return HostSnapshot {
-                    host_id: profile.id.clone(),
+                    host_id: effective_profile.id.clone(),
                     status: HostStatus::Error(diag.clone()),
-                    runtime: profile.runtime,
-                    runtime_version: profile.runtime_version.clone(),
+                    runtime: effective_profile.runtime,
+                    runtime_version: effective_profile.runtime_version.clone(),
                     containers: Vec::new(),
                     images: Vec::new(),
                     volumes: Vec::new(),
@@ -551,14 +953,48 @@ impl EngineManager {
                     quadlets: Vec::new(),
                     linger_status: LingerStatus::Unknown,
                     telemetry: HostTelemetry::default(),
+                    storage_breakdown: StorageBreakdown::default(),
+                    top_processes: Vec::new(),
+                    engine_events: Vec::new(),
                     diagnostic: Some(diag),
+                    resolved_socket_path: resolved_socket_path.clone(),
                 };
             }
         };
 
-        match engine.ping().await {
+        let ping_result = match engine.ping().await {
+            Ok(ping) => Ok(ping),
+            Err(first_err)
+                if matches!(effective_profile.transport, HostTransport::WslDistro { .. }) =>
+            {
+                tracing::warn!(
+                    host = %effective_profile.label,
+                    error = %first_err,
+                    "initial WSL engine ping failed; retrying once after 500ms"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                engine.ping().await
+            }
+            Err(err) => Err(err),
+        };
+
+        if resolved_socket_path.is_none()
+            && matches!(effective_profile.transport, HostTransport::RemoteSsh { .. })
+            && let Ok(cache) = self.resolved_ssh_sockets.lock()
+            && let Some((sock, _)) = cache.get(&profile.id)
+        {
+            resolved_socket_path = Some(sock.clone());
+        }
+
+        match ping_result {
             Ok(ping) => {
-                let containers = engine.list_containers(true).await.unwrap_or_default();
+                tracing::info!(
+                    host = %effective_profile.label,
+                    runtime = ?ping.runtime,
+                    rtt_ms = ping.rtt_ms,
+                    "host engine connected"
+                );
+                let mut containers = engine.list_containers(true).await.unwrap_or_default();
                 let images = engine.list_images().await.unwrap_or_default();
                 let volumes = engine.list_volumes().await.unwrap_or_default();
                 let networks = engine.list_networks().await.unwrap_or_default();
@@ -570,12 +1006,81 @@ impl EngineManager {
                 } else {
                     Vec::new()
                 };
+
+                let mut net_rx_total = 0_u64;
+                let mut net_tx_total = 0_u64;
+                let mut stats_count = 0_usize;
+                for ctr in &mut containers {
+                    if matches!(ctr.state, ContainerState::Running) && stats_count < 16 {
+                        stats_count += 1;
+                        if let Ok(Ok(sample)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            engine.container_stats(&ctr.id),
+                        )
+                        .await
+                        {
+                            ctr.cpu_percent = sample.cpu_percent;
+                            ctr.memory_bytes = sample.memory_bytes;
+                            net_rx_total = net_rx_total.saturating_add(sample.net_rx_bytes);
+                            net_tx_total = net_tx_total.saturating_add(sample.net_tx_bytes);
+                        }
+                    }
+                }
+
+                let mut top_processes = Vec::new();
+                let mut top_count = 0_usize;
+                for ctr in &containers {
+                    if matches!(ctr.state, ContainerState::Running) && top_count < 8 {
+                        top_count += 1;
+                        if let Ok(Ok(procs)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            engine.container_top(&ctr.id, &ctr.name),
+                        )
+                        .await
+                        {
+                            top_processes.extend(procs);
+                        }
+                    }
+                }
+
+                let mut storage_breakdown = match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    engine.disk_usage(),
+                )
+                .await
+                {
+                    Ok(Ok(df)) => df,
+                    _ => StorageBreakdown::default(),
+                };
+                if storage_breakdown.categories.is_empty()
+                    && (!containers.is_empty() || !images.is_empty() || !volumes.is_empty())
+                {
+                    storage_breakdown = fallback_storage_breakdown(&containers, &images, &volumes);
+                }
+
+                let engine_events = match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    engine.stream_events(Some(50)),
+                )
+                .await
+                {
+                    Ok(Ok(events)) => events,
+                    _ => Vec::new(),
+                };
+
                 let mut telemetry = HostTelemetry::default();
                 telemetry.cpu_percent = containers.iter().map(|c| c.cpu_percent).sum();
                 telemetry.memory_used_bytes = containers.iter().map(|c| c.memory_bytes).sum();
+                telemetry.net_rx_bytes_per_sec = net_rx_total;
+                telemetry.net_tx_bytes_per_sec = net_tx_total;
+                telemetry.storage_used_bytes = storage_breakdown
+                    .categories
+                    .iter()
+                    .map(|c| c.size_bytes)
+                    .sum();
 
                 HostSnapshot {
-                    host_id: profile.id.clone(),
+                    host_id: effective_profile.id.clone(),
                     status: HostStatus::Connected {
                         rtt_ms: Some(ping.rtt_ms),
                     },
@@ -589,12 +1094,23 @@ impl EngineManager {
                     quadlets: Vec::new(),
                     linger_status: LingerStatus::Unknown,
                     telemetry,
+                    storage_breakdown,
+                    top_processes,
+                    engine_events,
                     diagnostic: None,
+                    resolved_socket_path,
                 }
             }
             Err(err) => {
+                self.cached_engines.lock().await.remove(&profile.id);
+                tracing::warn!(
+                    host = %effective_profile.label,
+                    endpoint = %endpoint,
+                    error = %err,
+                    "host engine ping failed"
+                );
                 let diag = diagnose_error(
-                    &profile.label,
+                    &effective_profile.label,
                     &endpoint,
                     &err.to_string(),
                     wsl_probe.as_ref(),
@@ -606,10 +1122,10 @@ impl EngineManager {
                     HostStatus::Error(diag.clone())
                 };
                 HostSnapshot {
-                    host_id: profile.id.clone(),
+                    host_id: effective_profile.id.clone(),
                     status,
-                    runtime: profile.runtime,
-                    runtime_version: profile.runtime_version.clone(),
+                    runtime: effective_profile.runtime,
+                    runtime_version: effective_profile.runtime_version.clone(),
                     containers: Vec::new(),
                     images: Vec::new(),
                     volumes: Vec::new(),
@@ -618,7 +1134,11 @@ impl EngineManager {
                     quadlets: Vec::new(),
                     linger_status: LingerStatus::Unknown,
                     telemetry: HostTelemetry::default(),
+                    storage_breakdown: StorageBreakdown::default(),
+                    top_processes: Vec::new(),
+                    engine_events: Vec::new(),
                     diagnostic: Some(diag),
+                    resolved_socket_path,
                 }
             }
         }
@@ -629,44 +1149,58 @@ impl EngineManager {
         profile: &HostProfile,
         lock: Arc<RwLock<WriteLockMode>>,
     ) -> Result<Arc<dyn EngineBackend>, EngineError> {
-        match &profile.transport {
+        {
+            let guard = self.cached_engines.lock().await;
+            if let Some(cached) = guard.get(&profile.id) {
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let engine: Arc<dyn EngineBackend> = match &profile.transport {
             #[cfg(unix)]
             HostTransport::LocalUnixSocket { path } => {
                 let connector = crate::transport::UnixSocketConnector::new(path);
                 let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(Arc::new(GuardedEngine::with_shared_lock(
+                Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
-                )))
+                ))
             }
             #[cfg(windows)]
             HostTransport::WindowsNamedPipe { pipe_name } => {
                 let connector = crate::transport::NamedPipeConnector::new(pipe_name);
                 let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(Arc::new(GuardedEngine::with_shared_lock(
+                Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
-                )))
+                ))
             }
             HostTransport::WslDistro {
                 distro_name,
                 socket_path,
             } => {
-                let connector = WslRelayConnector::new(distro_name, socket_path);
-                let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(Arc::new(GuardedEngine::with_shared_lock(
+                let (resolved_sock, resolved_runtime) = self
+                    .resolved_wsl_sockets
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(&profile.id).cloned())
+                    .unwrap_or_else(|| (socket_path.clone(), profile.runtime));
+                let connector = WslRelayConnector::new(distro_name, &resolved_sock);
+                let http = HttpEngineClient::new(connector, resolved_runtime);
+                Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
-                )))
+                ))
             }
             HostTransport::RemoteSsh {
                 alias,
                 hostname,
                 port,
                 user,
+                auth_method,
                 identity_file,
                 proxy_jump,
                 socket_path,
@@ -678,42 +1212,160 @@ impl EngineManager {
                 let session = if let Some(s) = existing {
                     s
                 } else {
-                    let mut cfg = SshConnectConfig::new(alias, hostname, user);
-                    cfg.port = *port;
-                    cfg.identity_file = identity_file.clone();
-                    if let Some(jump_host) = proxy_jump {
-                        cfg.proxy_jump = Some(SshJumpTarget {
-                            hostname: jump_host.clone(),
-                            port: 22,
-                            user: user.clone(),
-                            identity_file: identity_file.clone(),
-                        });
-                    }
+                    let cfg = build_ssh_connect_config(
+                        alias,
+                        hostname,
+                        *port,
+                        user,
+                        *auth_method,
+                        identity_file.as_deref(),
+                        proxy_jump.as_deref(),
+                    );
+                    let ephemeral = self
+                        .ephemeral_ssh_creds
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&profile.id).cloned());
                     let creds = NativeKeyringStore::new();
                     let cred_ref: Option<&dyn CredentialStore> = Some(&creds);
-                    let connected = Arc::new(SshSession::connect(cfg, cred_ref, None).await?);
+                    let connected = Arc::new(SshSession::connect(cfg, cred_ref, ephemeral).await?);
                     let mut guard = self.ssh_sessions.lock().await;
                     guard.insert(profile.id.clone(), Arc::clone(&connected));
                     connected
                 };
 
-                let remote_sock = socket_path
-                    .clone()
-                    .unwrap_or_else(|| "/var/run/docker.sock".to_string());
-                let prefer_podman = !matches!(profile.runtime, RuntimeKind::Docker);
+                let (remote_sock, resolved_runtime) = if let Some(sock) = socket_path {
+                    (sock.clone(), profile.runtime)
+                } else if let Some(cached) = self
+                    .resolved_ssh_sockets
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&profile.id).cloned())
+                {
+                    cached
+                } else {
+                    match probe_remote_socket(&session).await {
+                        RemoteSocketProbe::Accessible { path, runtime } => {
+                            let val = (path, runtime);
+                            if let Ok(mut cache) = self.resolved_ssh_sockets.lock() {
+                                cache.insert(profile.id.clone(), val.clone());
+                            }
+                            val
+                        }
+                        RemoteSocketProbe::PermissionDenied { path, .. } => {
+                            return Err(EngineError::Transport(format!(
+                                "Permission denied accessing {path} on remote host (add user '{user}' to docker group: sudo usermod -aG docker {user})"
+                            )));
+                        }
+                        RemoteSocketProbe::NotFound => {
+                            ("/var/run/docker.sock".to_string(), profile.runtime)
+                        }
+                    }
+                };
+                tracing::info!(host = %profile.label, socket = %remote_sock, runtime = ?resolved_runtime, "using SSH engine socket");
+                let prefer_podman = !matches!(resolved_runtime, RuntimeKind::Docker);
                 let connector = SshSocketConnector::new(session, remote_sock, prefer_podman);
-                let http = HttpEngineClient::new(connector, profile.runtime);
-                Ok(Arc::new(GuardedEngine::with_shared_lock(
+                let http = HttpEngineClient::new(connector, resolved_runtime);
+                Arc::new(GuardedEngine::with_shared_lock(
                     http,
                     profile.label.clone(),
                     lock,
-                )))
+                ))
             }
             #[allow(unreachable_patterns)]
-            other => Err(EngineError::Transport(format!(
-                "unsupported transport on current OS: {other:?}"
-            ))),
-        }
+            other => {
+                return Err(EngineError::Transport(format!(
+                    "unsupported transport on current OS: {other:?}"
+                )));
+            }
+        };
+
+        let mut guard = self.cached_engines.lock().await;
+        guard.insert(profile.id.clone(), Arc::clone(&engine));
+        Ok(engine)
+    }
+}
+
+fn fallback_storage_breakdown(
+    containers: &[ContainerSummary],
+    images: &[ImageSummary],
+    volumes: &[VolumeSummary],
+) -> StorageBreakdown {
+    let img_bytes: u64 = images.iter().map(|i| i.size_bytes).sum();
+    let img_active = images.iter().filter(|i| i.in_use).count();
+    let img_reclaim: u64 = images
+        .iter()
+        .filter(|i| i.dangling || !i.in_use)
+        .map(|i| i.size_bytes)
+        .sum();
+    let vol_bytes: u64 = volumes.iter().filter_map(|v| v.size_bytes).sum();
+    let vol_active = volumes.iter().filter(|v| !v.attached_to.is_empty()).count();
+    let vol_reclaim: u64 = volumes
+        .iter()
+        .filter(|v| v.attached_to.is_empty())
+        .filter_map(|v| v.size_bytes)
+        .sum();
+    let ctr_active = containers
+        .iter()
+        .filter(|c| matches!(c.state, ContainerState::Running))
+        .count();
+
+    let mut breakdown = StorageBreakdown::default();
+    breakdown.categories = vec![
+        DiskUsageCategory {
+            label: "Images".to_string(),
+            total_count: images.len(),
+            active_count: img_active,
+            size_bytes: img_bytes,
+            reclaimable_bytes: img_reclaim,
+        },
+        DiskUsageCategory {
+            label: "Containers".to_string(),
+            total_count: containers.len(),
+            active_count: ctr_active,
+            size_bytes: 0,
+            reclaimable_bytes: 0,
+        },
+        DiskUsageCategory {
+            label: "Volumes".to_string(),
+            total_count: volumes.len(),
+            active_count: vol_active,
+            size_bytes: vol_bytes,
+            reclaimable_bytes: vol_reclaim,
+        },
+    ];
+    breakdown
+}
+
+fn build_ssh_connect_config(
+    alias: &str,
+    hostname: &str,
+    port: u16,
+    user: &str,
+    auth_method: SshAuthMethod,
+    identity_file: Option<&Path>,
+    proxy_jump: Option<&str>,
+) -> SshConnectConfig {
+    let mut cfg = SshConnectConfig::new(alias, hostname, user);
+    cfg.port = port;
+    cfg.auth_method = auth_method;
+    cfg.identity_file = identity_file.map(Path::to_path_buf);
+    if let Some(jump_host) = proxy_jump {
+        cfg.proxy_jump = Some(SshJumpTarget {
+            hostname: jump_host.to_string(),
+            port: 22,
+            user: user.to_string(),
+            identity_file: cfg.identity_file.clone(),
+        });
+    }
+    cfg
+}
+
+fn output_to_exec_result(out: std::process::Output) -> ExecResult {
+    ExecResult {
+        exit_code: i64::from(out.status.code().unwrap_or(-1)),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
 }
 

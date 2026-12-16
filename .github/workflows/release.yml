@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - 'v*'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -19,8 +19,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate Tag & Workspace Version
+    runs-on: ubuntu-24.04
+    outputs:
+      ver: ${{ steps.version.outputs.ver }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml version matches pushed tag
+        id: version
+        run: |
+          CARGO_VER=$(python3 - <<'EOF'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          print(data["workspace"]["package"]["version"])
+          EOF
+          )
+          echo "Cargo.toml version: ${CARGO_VER}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED="refs/tags/v${CARGO_VER}"
+            if [[ "${GITHUB_REF}" != "${EXPECTED}" ]]; then
+              echo "::error::Tag ${GITHUB_REF} does not match Cargo.toml workspace.package.version (${CARGO_VER}). Expected ${EXPECTED}."
+              exit 1
+            fi
+            echo "ver=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ver=${CARGO_VER}-rc" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.label }})
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
@@ -67,17 +98,6 @@ jobs:
         with:
           key: release-${{ matrix.label }}
 
-      - name: Determine version
-        id: version
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "ver=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            VER=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys;print(json.load(sys.stdin)['packages'][0]['version'])")
-            echo "ver=${VER}-rc" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
         run: |
@@ -98,11 +118,11 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p podpane-app
 
-      - name: Package Windows MSI and Portable ZIP
+      - name: Package Windows Portable ZIP and MSI
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          $ver = "${{ steps.version.outputs.ver }}"
+          $ver = "${{ needs.validate.outputs.ver }}"
           $target = "${{ matrix.target }}"
           $arch = "${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -127,7 +147,7 @@ jobs:
         run: |
           chmod +x assets/packaging/macos/package-macos.sh
           ./assets/packaging/macos/package-macos.sh \
-            "${{ steps.version.outputs.ver }}" \
+            "${{ needs.validate.outputs.ver }}" \
             "${{ matrix.target }}" \
             "${{ matrix.arch }}" \
             "target/${{ matrix.target }}/release/podpane-app" \
@@ -136,7 +156,7 @@ jobs:
       - name: Package Linux archives, .deb, and .rpm
         if: matrix.platform == 'linux'
         run: |
-          VER="${{ steps.version.outputs.ver }}"
+          VER="${{ needs.validate.outputs.ver }}"
           TARGET="${{ matrix.target }}"
           ARCH="${{ matrix.arch }}"
           mkdir -p dist
@@ -161,7 +181,7 @@ jobs:
 
   finalize:
     name: Checksums, Provenance & Release
-    needs: build
+    needs: [validate, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -191,7 +211,6 @@ jobs:
         run: |
           python3 - <<'EOF'
           from pathlib import Path
-          import os
           text = Path("CHANGELOG.md").read_text(encoding="utf-8")
           sections = text.split("\n## ")
           body = "## " + sections[1] if len(sections) > 1 else "Release build"

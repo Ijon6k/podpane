@@ -1,11 +1,14 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use podpane_platform::keyring::{CredentialStore, ssh_passphrase_account};
-use podpane_platform::ssh::{SshAgentEndpoint, ssh_agent_endpoint};
+use podpane_core::model::SshAuthMethod;
+use podpane_platform::keyring::{CredentialStore, ssh_passphrase_account, ssh_password_account};
+use podpane_platform::ssh::{
+    SshAgentEndpoint, default_ssh_dir, expand_tilde_path, ssh_agent_endpoint,
+};
 use russh::ChannelMsg;
-use russh::client::{self, Config, Handle, Handler};
+use russh::client::{self, Config, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyBase64, load_secret_key};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -19,12 +22,33 @@ use crate::client::ExecResult;
 use crate::error::EngineError;
 use crate::transport::AsyncEngineStream;
 
+#[derive(Clone, Default)]
+pub struct SshRuntimeCredentials {
+    pub method: SshAuthMethod,
+    pub passphrase: Option<Zeroizing<String>>,
+    pub password: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for SshRuntimeCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshRuntimeCredentials")
+            .field("method", &self.method)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshConnectConfig {
     pub alias: String,
     pub hostname: String,
     pub port: u16,
     pub user: String,
+    pub auth_method: SshAuthMethod,
     pub identity_file: Option<PathBuf>,
     pub proxy_jump: Option<SshJumpTarget>,
     pub keepalive_secs: u64,
@@ -44,10 +68,11 @@ impl SshConnectConfig {
             hostname: hostname.into(),
             port: 22,
             user: user.into(),
+            auth_method: SshAuthMethod::Auto,
             identity_file: None,
             proxy_jump: None,
             keepalive_secs: 15,
-            connect_timeout_secs: 10,
+            connect_timeout_secs: 15,
             strict_host_key_checking: true,
             known_hosts_path: default_known_hosts_path(),
         }
@@ -168,10 +193,10 @@ impl SshSession {
     pub async fn connect(
         config: SshConnectConfig,
         credentials: Option<&dyn CredentialStore>,
-        password: Option<Zeroizing<String>>,
+        runtime_creds: Option<SshRuntimeCredentials>,
     ) -> Result<Self, EngineError> {
         let mut russh_cfg = Config {
-            inactivity_timeout: Some(Duration::from_secs(config.connect_timeout_secs.max(5))),
+            inactivity_timeout: None,
             keepalive_interval: Some(Duration::from_secs(config.keepalive_secs.max(5))),
             keepalive_max: 3,
             preferred: russh::Preferred::DEFAULT,
@@ -190,6 +215,7 @@ impl SshSession {
         };
 
         let mut key_warnings = Vec::new();
+        let timeout_secs = config.connect_timeout_secs.max(5);
         let (mut handle, bastion_session) = if let Some(jump) = &config.proxy_jump {
             let mut jump_cfg = SshConnectConfig::new(
                 format!("{}-bastion", config.alias),
@@ -206,7 +232,7 @@ impl SshSession {
                 .open_direct_tcpip(&config.hostname, config.port)
                 .await?;
             let connect_res = tokio::time::timeout(
-                Duration::from_secs(config.connect_timeout_secs),
+                Duration::from_secs(timeout_secs),
                 client::connect_stream(russh_cfg, stream, handler),
             )
             .await;
@@ -214,9 +240,35 @@ impl SshSession {
             (handle, Some(Box::new(bastion)))
         } else {
             let addr = (config.hostname.as_str(), config.port);
+            tracing::info!(host = %config.hostname, port = config.port, timeout_secs, "connecting SSH TCP socket");
+            let tcp_stream = match tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    tracing::warn!(host = %config.hostname, port = config.port, error = %err, "SSH TCP connect failed");
+                    return Err(EngineError::Ssh(format!(
+                        "TCP connection to {}:{} failed: {err}",
+                        config.hostname, config.port
+                    )));
+                }
+                Err(_) => {
+                    tracing::warn!(host = %config.hostname, port = config.port, timeout_secs, "SSH TCP connect timed out");
+                    return Err(EngineError::Ssh(format!(
+                        "TCP connection to {}:{} timed out after {timeout_secs}s (check IP/port, firewall, or LAN/VPN reachability)",
+                        config.hostname, config.port
+                    )));
+                }
+            };
+            let _ = tcp_stream.set_nodelay(true);
+            tracing::info!(host = %config.hostname, port = config.port, "TCP connected; starting SSH handshake");
+
             let connect_res = tokio::time::timeout(
-                Duration::from_secs(config.connect_timeout_secs),
-                client::connect(russh_cfg, addr, handler),
+                Duration::from_secs(timeout_secs),
+                client::connect_stream(russh_cfg, tcp_stream, handler),
             )
             .await;
             let handle = Self::unwrap_connect_result(connect_res, &key_rejection)?;
@@ -227,10 +279,12 @@ impl SshSession {
             &mut handle,
             &config,
             credentials,
-            password,
+            runtime_creds,
             &mut key_warnings,
         )
         .await?;
+
+        tracing::info!(user = %config.user, host = %config.hostname, port = config.port, "SSH session authenticated");
 
         Ok(Self {
             config,
@@ -293,60 +347,222 @@ impl SshSession {
         handle: &mut Handle<PodpaneSshHandler>,
         config: &SshConnectConfig,
         credentials: Option<&dyn CredentialStore>,
-        password: Option<Zeroizing<String>>,
+        runtime_creds: Option<SshRuntimeCredentials>,
         key_warnings: &mut Vec<String>,
     ) -> Result<(), EngineError> {
-        if Self::try_agent_auth(handle, &config.user).await? {
-            return Ok(());
+        let effective_method = runtime_creds
+            .as_ref()
+            .map(|c| c.method)
+            .unwrap_or(config.auth_method);
+
+        match effective_method {
+            SshAuthMethod::Auto => {
+                if Self::try_agent_auth(handle, &config.user).await? {
+                    return Ok(());
+                }
+
+                let mut last_key_hint: Option<String> = None;
+                let runtime_passphrase = runtime_creds
+                    .as_ref()
+                    .and_then(|c| c.passphrase.as_ref())
+                    .filter(|s| !s.is_empty());
+
+                if let Some(raw_id) = &config.identity_file {
+                    let expanded = expand_tilde_path(&raw_id.to_string_lossy());
+                    if !expanded.exists() {
+                        last_key_hint = Some(format!(
+                            "SSH private key file not found: {}",
+                            expanded.display()
+                        ));
+                    } else {
+                        if let Some(warn) = platform_agent::check_key_permissions(&expanded) {
+                            key_warnings.push(warn);
+                        }
+                        let stored_pp =
+                            resolve_key_passphrase(&expanded, runtime_passphrase, credentials);
+                        match Self::try_keyfile_auth(
+                            handle,
+                            &config.user,
+                            &expanded,
+                            stored_pp.as_deref().map(|z| z.as_str()),
+                        )
+                        .await
+                        {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {
+                                last_key_hint = Some(format!(
+                                    "SSH server rejected key {} for {}@{}:{}",
+                                    expanded.display(),
+                                    config.user,
+                                    config.hostname,
+                                    config.port
+                                ));
+                            }
+                            Err(err) => {
+                                last_key_hint = Some(err.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    for candidate in default_auto_key_candidates() {
+                        if !candidate.exists() {
+                            continue;
+                        }
+                        if let Some(warn) = platform_agent::check_key_permissions(&candidate) {
+                            key_warnings.push(warn);
+                        }
+                        let stored_pp =
+                            resolve_key_passphrase(&candidate, runtime_passphrase, credentials);
+                        match Self::try_keyfile_auth(
+                            handle,
+                            &config.user,
+                            &candidate,
+                            stored_pp.as_deref().map(|z| z.as_str()),
+                        )
+                        .await
+                        {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {
+                                last_key_hint = Some(format!(
+                                    "SSH server rejected default key {} for {}@{}:{}",
+                                    candidate.display(),
+                                    config.user,
+                                    config.hostname,
+                                    config.port
+                                ));
+                            }
+                            Err(err) => {
+                                last_key_hint = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+
+                if let Some(secret) =
+                    resolve_password(&config.alias, runtime_creds.as_ref(), credentials)
+                {
+                    if Self::try_password_or_kbd_interactive(handle, &config.user, secret.as_str())
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    return Err(EngineError::AuthFailed(format!(
+                        "SSH password rejected for {}@{}:{} (check password or verify PasswordAuthentication / PAM is enabled on the server)",
+                        config.user, config.hostname, config.port
+                    )));
+                }
+
+                if let Some(hint) = last_key_hint {
+                    return Err(EngineError::AuthFailed(hint));
+                }
+
+                Err(EngineError::AuthFailed(format!(
+                    "SSH authentication failed for {}@{}:{} (SSH Agent and default keys ~/.ssh/id_ed25519 / ~/.ssh/id_rsa did not succeed; try selecting SSH Key or Password)",
+                    config.user, config.hostname, config.port
+                )))
+            }
+            SshAuthMethod::KeyFile => {
+                let raw_path = config.identity_file.as_ref().ok_or_else(|| {
+                    EngineError::AuthFailed(
+                        "SSH private key path is required for SSH Key authentication".to_string(),
+                    )
+                })?;
+                let expanded = expand_tilde_path(&raw_path.to_string_lossy());
+                if expanded.as_os_str().is_empty() {
+                    return Err(EngineError::AuthFailed(
+                        "SSH private key path is required for SSH Key authentication".to_string(),
+                    ));
+                }
+                if !expanded.exists() {
+                    return Err(EngineError::AuthFailed(format!(
+                        "SSH private key file not found: {}",
+                        expanded.display()
+                    )));
+                }
+                if let Some(warn) = platform_agent::check_key_permissions(&expanded) {
+                    key_warnings.push(warn);
+                }
+                let runtime_passphrase = runtime_creds
+                    .as_ref()
+                    .and_then(|c| c.passphrase.as_ref())
+                    .filter(|s| !s.is_empty());
+                let passphrase = resolve_key_passphrase(&expanded, runtime_passphrase, credentials);
+                if Self::try_keyfile_auth(
+                    handle,
+                    &config.user,
+                    &expanded,
+                    passphrase.as_deref().map(|z| z.as_str()),
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                Err(EngineError::AuthFailed(format!(
+                    "SSH server rejected key {} for {}@{}:{} (verify ~/.ssh/authorized_keys on the server)",
+                    expanded.display(),
+                    config.user,
+                    config.hostname,
+                    config.port
+                )))
+            }
+            SshAuthMethod::Password => {
+                let secret = resolve_password(&config.alias, runtime_creds.as_ref(), credentials)
+                    .ok_or_else(|| {
+                    EngineError::AuthFailed(
+                        "SSH password is required for Password authentication".to_string(),
+                    )
+                })?;
+                if Self::try_password_or_kbd_interactive(handle, &config.user, secret.as_str())
+                    .await?
+                {
+                    return Ok(());
+                }
+                Err(EngineError::AuthFailed(format!(
+                    "SSH password rejected for {}@{}:{} (check password or verify PasswordAuthentication / PAM is enabled on the server)",
+                    config.user, config.hostname, config.port
+                )))
+            }
+        }
+    }
+
+    async fn try_password_or_kbd_interactive(
+        handle: &mut Handle<PodpaneSshHandler>,
+        user: &str,
+        password: &str,
+    ) -> Result<bool, EngineError> {
+        let pw_res = handle
+            .authenticate_password(user, password)
+            .await
+            .map_err(|e| {
+                EngineError::AuthFailed(format!("SSH password authentication failed: {e}"))
+            })?;
+        if pw_res.success() {
+            return Ok(true);
         }
 
-        if let Some(id_path) = &config.identity_file {
-            if let Some(warn) = platform_agent::check_key_permissions(id_path) {
-                key_warnings.push(warn);
-            }
-            let passphrase = credentials.and_then(|store| {
-                store
-                    .get_secret(&ssh_passphrase_account(&format!(
-                        "passphrase:{}",
-                        id_path.display()
-                    )))
-                    .ok()
-                    .flatten()
-            });
-            if Self::try_keyfile_auth(
-                handle,
-                &config.user,
-                id_path,
-                passphrase.as_deref().map(|z| z.as_str()),
-            )
-            .await?
-            {
-                return Ok(());
+        let Ok(mut kbd_state) = handle
+            .authenticate_keyboard_interactive_start(user, None)
+            .await
+        else {
+            return Ok(false);
+        };
+        for _ in 0..4 {
+            match kbd_state {
+                KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                    let responses = vec![password.to_string(); prompts.len()];
+                    match handle
+                        .authenticate_keyboard_interactive_respond(responses)
+                        .await
+                    {
+                        Ok(next) => kbd_state = next,
+                        Err(_) => return Ok(false),
+                    }
+                }
             }
         }
-
-        let pw = password.or_else(|| {
-            credentials.and_then(|store| {
-                store
-                    .get_secret(&ssh_passphrase_account(&config.alias))
-                    .ok()
-                    .flatten()
-            })
-        });
-        if let Some(secret) = pw {
-            let auth_res = handle
-                .authenticate_password(&config.user, secret.as_str())
-                .await
-                .map_err(|e| EngineError::AuthFailed(e.to_string()))?;
-            if auth_res.success() {
-                return Ok(());
-            }
-        }
-
-        Err(EngineError::AuthFailed(format!(
-            "authentication rejected for {}@{}:{}",
-            config.user, config.hostname, config.port
-        )))
+        Ok(false)
     }
 
     async fn try_agent_auth(
@@ -420,12 +636,11 @@ impl SshSession {
     async fn try_keyfile_auth(
         handle: &mut Handle<PodpaneSshHandler>,
         user: &str,
-        path: &std::path::Path,
+        path: &Path,
         passphrase: Option<&str>,
     ) -> Result<bool, EngineError> {
-        let key_pair = load_secret_key(path, passphrase).map_err(|e| {
-            EngineError::AuthFailed(format!("failed to load {}: {e}", path.display()))
-        })?;
+        let key_pair = load_secret_key(path, passphrase)
+            .map_err(|e| classify_key_load_error(path, passphrase.is_some(), &e.to_string()))?;
         let best_rsa = handle
             .best_supported_rsa_hash()
             .await
@@ -443,7 +658,12 @@ impl SshSession {
                 PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg),
             )
             .await
-            .map_err(|e| EngineError::AuthFailed(e.to_string()))?;
+            .map_err(|e| {
+                EngineError::AuthFailed(format!(
+                    "SSH key authentication failed for {}: {e}",
+                    path.display()
+                ))
+            })?;
         Ok(res.success())
     }
 
@@ -567,4 +787,86 @@ impl SshSession {
             .await
             .map_err(|e| EngineError::Ssh(format!("SFTP handshake failed: {e}")))
     }
+}
+
+pub fn default_auto_key_candidates() -> Vec<PathBuf> {
+    let Some(ssh_dir) = default_ssh_dir() else {
+        return Vec::new();
+    };
+    vec![ssh_dir.join("id_ed25519"), ssh_dir.join("id_rsa")]
+}
+
+fn resolve_key_passphrase(
+    key_path: &Path,
+    runtime_passphrase: Option<&Zeroizing<String>>,
+    credentials: Option<&dyn CredentialStore>,
+) -> Option<Zeroizing<String>> {
+    if let Some(pp) = runtime_passphrase
+        && !pp.is_empty()
+    {
+        return Some(pp.clone());
+    }
+    credentials.and_then(|store| {
+        store
+            .get_secret(&ssh_passphrase_account(&format!(
+                "passphrase:{}",
+                key_path.display()
+            )))
+            .ok()
+            .flatten()
+    })
+}
+
+fn resolve_password(
+    alias: &str,
+    runtime_creds: Option<&SshRuntimeCredentials>,
+    credentials: Option<&dyn CredentialStore>,
+) -> Option<Zeroizing<String>> {
+    if let Some(pw) = runtime_creds
+        .and_then(|c| c.password.as_ref())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(pw.clone());
+    }
+    credentials.and_then(|store| {
+        store
+            .get_secret(&ssh_password_account(alias))
+            .ok()
+            .flatten()
+            .or_else(|| {
+                store
+                    .get_secret(&ssh_passphrase_account(alias))
+                    .ok()
+                    .flatten()
+            })
+    })
+}
+
+pub fn classify_key_load_error(path: &Path, has_passphrase: bool, raw_error: &str) -> EngineError {
+    let lower = raw_error.to_ascii_lowercase();
+    if lower.contains("not found") || lower.contains("no such file") || lower.contains("os error 2")
+    {
+        return EngineError::AuthFailed(format!(
+            "SSH private key file not found: {}",
+            path.display()
+        ));
+    }
+    if lower.contains("decrypt")
+        || lower.contains("passphrase")
+        || lower.contains("encrypted")
+        || lower.contains("cipher")
+        || lower.contains("password")
+        || lower.contains("keyisencrypted")
+    {
+        let detail = if has_passphrase {
+            "incorrect passphrase for encrypted SSH private key"
+        } else {
+            "SSH private key is encrypted and requires a passphrase"
+        };
+        return EngineError::AuthFailed(format!("{detail}: {}", path.display()));
+    }
+    EngineError::AuthFailed(format!(
+        "failed to load SSH private key {}: {raw_error}",
+        path.display()
+    ))
 }

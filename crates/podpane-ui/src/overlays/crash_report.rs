@@ -189,7 +189,7 @@ pub fn render_crash_report_modal(
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.state.update(cx, |s, _| s.dismiss_crash_report());
                                             open_url_or_copy(
-                                                "https://github.com/podpane/podpane/issues/new",
+                                                "https://github.com/ijon6k/podpane/issues/new",
                                                 "Opened GitHub crash issue form",
                                                 &this.state,
                                                 cx,

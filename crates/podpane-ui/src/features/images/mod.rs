@@ -201,11 +201,10 @@ fn render_image_row(img: &ImageSummary, cx: &mut Context<crate::shell::AppRoot>)
         .flex()
         .items_center()
         .gap(px(10.0))
+        .cursor_pointer()
         .hover(|s| s.bg(tokens.bg_hover))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |s, _| s.open_image_inspect(&id_inspect));
-            cx.notify();
+            this.trigger_image_inspect(id_inspect.clone(), cx);
         }))
         .child(
             div()
@@ -457,6 +456,7 @@ fn img_filter_btn(
         .flex()
         .items_center()
         .text_size(px(12.0))
+        .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |s, _| s.image_filter = filter);
             cx.notify();
@@ -490,6 +490,7 @@ fn img_tab_btn(
             tokens.line_hairline
         })
         .text_size(px(12.0))
+        .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |s, _| s.inspected_image_tab = tab);
             cx.notify();

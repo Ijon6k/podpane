@@ -1,29 +1,42 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Body as _;
+use hyper::client::conn::http1::SendRequest;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use podpane_core::model::{
     AttachedEndpoint, ContainerId, ContainerInspect, ContainerMetricsSample, ContainerState,
     ContainerSummary, DiskUsageCategory, EngineEvent, EventSeverity, ImageId, ImageInspect,
     ImageLayer, ImageSummary, IpamConfig, MountSpec, NetworkDriver, NetworkId, NetworkSummary,
-    PortBinding, PruneDryRunPlan, RuntimeKind, StorageBreakdown, VolumeSummary, WritableDiffEntry,
-    WritableDiffKind,
+    PortBinding, ProcessEntry, PruneDryRunPlan, RuntimeKind, StorageBreakdown, VolumeSummary,
+    WritableDiffEntry, WritableDiffKind,
 };
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::client::{ContainerEngine, CreateNetworkSpec, LogOptions, PingInfo};
 use crate::error::EngineError;
 use crate::transport::StreamConnector;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpEngineClient<C: StreamConnector> {
     connector: C,
     runtime_hint: RuntimeKind,
+    pooled_sender: Arc<AsyncMutex<Option<SendRequest<Full<Bytes>>>>>,
+}
+
+impl<C: StreamConnector> std::fmt::Debug for HttpEngineClient<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpEngineClient")
+            .field("connector", &self.connector)
+            .field("runtime_hint", &self.runtime_hint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<C: StreamConnector> HttpEngineClient<C> {
@@ -31,11 +44,32 @@ impl<C: StreamConnector> HttpEngineClient<C> {
         Self {
             connector,
             runtime_hint,
+            pooled_sender: Arc::new(AsyncMutex::new(None)),
         }
     }
 
     pub fn connector(&self) -> &C {
         &self.connector
+    }
+
+    fn build_request(
+        method: &Method,
+        path: &str,
+        body: Option<Bytes>,
+    ) -> Result<Request<Full<Bytes>>, EngineError> {
+        let full_body = Full::new(body.unwrap_or_default());
+        let mut req_builder = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("Host", "localhost");
+
+        if path.contains("create") || !full_body.is_end_stream() {
+            req_builder = req_builder.header("Content-Type", "application/json");
+        }
+
+        req_builder
+            .body(full_body)
+            .map_err(|e| EngineError::InvalidInput(format!("failed to build HTTP request: {e}")))
     }
 
     pub(crate) async fn send_request(
@@ -44,63 +78,89 @@ impl<C: StreamConnector> HttpEngineClient<C> {
         path: &str,
         body: Option<Bytes>,
     ) -> Result<(StatusCode, BTreeMap<String, String>, Bytes), EngineError> {
-        let stream = self.connector.connect().await?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| EngineError::Transport(format!("HTTP handshake failed: {e}")))?;
+        let mut guard = self.pooled_sender.lock().await;
+        let mut last_err: Option<EngineError> = None;
 
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        for attempt in 0..2 {
+            let mut sender = if let Some(mut existing) = guard.take()
+                && existing.ready().await.is_ok()
+            {
+                existing
+            } else {
+                let stream = self.connector.connect().await?;
+                let io = TokioIo::new(stream);
+                let (mut new_sender, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| EngineError::Transport(format!("HTTP handshake failed: {e}")))?;
 
-        let full_body = Full::new(body.unwrap_or_default());
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("Host", "localhost");
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
 
-        if path.contains("create") || !full_body.is_end_stream() {
-            req_builder = req_builder.header("Content-Type", "application/json");
-        }
+                if let Err(e) = new_sender.ready().await {
+                    last_err = Some(EngineError::Transport(format!(
+                        "HTTP connection closed before ready: {e}"
+                    )));
+                    continue;
+                }
+                new_sender
+            };
 
-        let req = req_builder
-            .body(full_body)
-            .map_err(|e| EngineError::InvalidInput(format!("failed to build HTTP request: {e}")))?;
+            let req = Self::build_request(&method, path, body.clone())?;
+            match sender.send_request(req).await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let mut headers = BTreeMap::new();
+                    for (name, value) in resp.headers() {
+                        if let Ok(val) = value.to_str() {
+                            headers.insert(name.as_str().to_ascii_lowercase(), val.to_string());
+                        }
+                    }
 
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| EngineError::Transport(format!("HTTP request failed: {e}")))?;
+                    let collected = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map_err(|e| {
+                            EngineError::Transport(format!("failed to read HTTP body: {e}"))
+                        })?
+                        .to_bytes();
 
-        let status = resp.status();
-        let mut headers = BTreeMap::new();
-        for (name, value) in resp.headers() {
-            if let Ok(val) = value.to_str() {
-                headers.insert(name.as_str().to_ascii_lowercase(), val.to_string());
+                    // Return keep-alive sender to pool when connection remains open.
+                    let wants_close = headers
+                        .get("connection")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+                    if !wants_close {
+                        *guard = Some(sender);
+                    }
+
+                    if !status.is_success() {
+                        let msg = String::from_utf8_lossy(&collected).trim().to_string();
+                        return Err(EngineError::Http {
+                            status: status.as_u16(),
+                            message: if msg.is_empty() {
+                                status.to_string()
+                            } else {
+                                msg
+                            },
+                        });
+                    }
+
+                    return Ok((status, headers, collected));
+                }
+                Err(err) => {
+                    last_err = Some(EngineError::Transport(format!(
+                        "HTTP request failed: {err}"
+                    )));
+                    if attempt == 0 && (err.is_closed() || err.is_incomplete_message()) {
+                        continue;
+                    }
+                    break;
+                }
             }
         }
 
-        let collected = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| EngineError::Transport(format!("failed to read HTTP body: {e}")))?
-            .to_bytes();
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&collected).trim().to_string();
-            return Err(EngineError::Http {
-                status: status.as_u16(),
-                message: if msg.is_empty() {
-                    status.to_string()
-                } else {
-                    msg
-                },
-            });
-        }
-
-        Ok((status, headers, collected))
+        Err(last_err.unwrap_or_else(|| EngineError::Transport("HTTP request failed".to_string())))
     }
 
     pub(crate) async fn get_json(&self, path: &str) -> Result<Value, EngineError> {
@@ -261,6 +321,16 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         );
         let value = self.get_json(&path).await?;
         Ok(parse_container_stats(id.as_str(), &value))
+    }
+
+    async fn container_top(
+        &self,
+        id: &ContainerId,
+        container_name: &str,
+    ) -> Result<Vec<ProcessEntry>, EngineError> {
+        let path = format!("/containers/{}/top", url_encode_segment(id.as_str()));
+        let value = self.get_json(&path).await?;
+        Ok(parse_container_top(container_name, &value))
     }
 
     async fn stream_events(&self, limit: Option<usize>) -> Result<Vec<EngineEvent>, EngineError> {
@@ -1129,6 +1199,93 @@ fn parse_disk_usage(val: &Value) -> StorageBreakdown {
     }
 
     breakdown
+}
+
+fn parse_container_top(container_name: &str, val: &Value) -> Vec<ProcessEntry> {
+    let titles: Vec<String> = val
+        .get("Titles")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(rows) = val.get("Processes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let find_col = |candidates: &[&str]| -> Option<usize> {
+        titles
+            .iter()
+            .position(|title| candidates.iter().any(|c| title == c))
+    };
+
+    let pid_col = find_col(&["pid"]);
+    let user_col = find_col(&["user", "uid"]);
+    let cpu_col = find_col(&["%cpu", "cpu", "c"]);
+    let mem_col = find_col(&["%mem", "mem", "rss"]);
+    let cmd_col = find_col(&["cmd", "command"]);
+
+    rows.iter()
+        .filter_map(Value::as_array)
+        .map(|cols| {
+            let cell = |idx: Option<usize>| -> String {
+                idx.and_then(|i| cols.get(i))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let pid = {
+                let v = cell(pid_col);
+                if v.is_empty() {
+                    cell(cols.get(1).map(|_| 1))
+                } else {
+                    v
+                }
+            };
+            let user = {
+                let v = cell(user_col);
+                if v.is_empty() {
+                    cell(cols.first().map(|_| 0))
+                } else {
+                    v
+                }
+            };
+            let cpu = {
+                let v = cell(cpu_col);
+                if v.is_empty() { "—".to_string() } else { v }
+            };
+            let memory = {
+                let v = cell(mem_col);
+                if v.is_empty() { "—".to_string() } else { v }
+            };
+            let command = {
+                let v = cell(cmd_col);
+                if v.is_empty() {
+                    cols.last()
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                } else {
+                    v
+                }
+            };
+
+            ProcessEntry {
+                container_name: container_name.to_string(),
+                pid,
+                user,
+                cpu,
+                memory,
+                command,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn url_encode_segment(segment: &str) -> String {

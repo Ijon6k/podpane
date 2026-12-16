@@ -101,6 +101,7 @@ impl RenderOnce for NavItem {
             .items_center()
             .when(self.collapsed, |this| this.justify_center())
             .when(!self.collapsed, |this| this.gap(px(10.0)))
+            .cursor_pointer()
             .hover(|s| {
                 if self.active {
                     s.bg(tokens.bg_selected)

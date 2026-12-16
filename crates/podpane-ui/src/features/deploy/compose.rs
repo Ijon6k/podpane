@@ -42,14 +42,26 @@ pub fn render_compose_hub(state: &AppState, cx: &mut Context<crate::shell::AppRo
                     "Open Folder",
                     "Mount local compose workspace",
                     IconName::FolderOpen,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |s, _| {
-                            s.status_notice = Some(
-                                "Use Open Folder or Clone Git Repo to load a compose workspace"
-                                    .to_string(),
-                            );
+                    cx.listener(|_this, _, _, cx| {
+                        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("Select Compose Stack Folder".into()),
                         });
-                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await
+                                && let Some(dir) = paths.into_iter().next()
+                            {
+                                let _ = this.update(cx, |app_root, cx| {
+                                    app_root.state.update(cx, |s, _| {
+                                        s.add_local_stack_folder(dir);
+                                    });
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                     }),
                     cx,
                 ))

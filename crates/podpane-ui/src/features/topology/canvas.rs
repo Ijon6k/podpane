@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, ScrollEvent,
     StatefulInteractiveElement, Styled, TestSupportExt as _, canvas, div, point, px,
 };
 use podpane_engine::{TopologyGraph, TopologyNodeKind};
@@ -109,6 +110,51 @@ pub fn render_topology_canvas(
         .relative()
         .overflow_hidden()
         .bg(tokens.bg_inset)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                this.state.update(cx, |s, _| {
+                    s.topology_dragging = true;
+                    s.topology_drag_last_x = f32::from(ev.position.x);
+                    s.topology_drag_last_y = f32::from(ev.position.y);
+                });
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            let x = f32::from(ev.position.x);
+            let y = f32::from(ev.position.y);
+            let mut moved = false;
+            this.state.update(cx, |s, _| {
+                if s.topology_dragging {
+                    s.topology_pan_x += x - s.topology_drag_last_x;
+                    s.topology_pan_y += y - s.topology_drag_last_y;
+                    s.topology_drag_last_x = x;
+                    s.topology_drag_last_y = y;
+                    moved = true;
+                }
+            });
+            if moved {
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.state.update(cx, |s, _| {
+                    s.topology_dragging = false;
+                });
+            }),
+        )
+        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+            let dy = f32::from(ev.delta.pixel_delta(px(24.0)).y);
+            if dy.abs() > 0.0 {
+                let delta = if dy > 0.0 { 0.1 } else { -0.1 };
+                this.state.update(cx, |s, _| {
+                    s.adjust_topology_zoom(delta);
+                });
+                cx.notify();
+            }
+        }))
         .child(edges_layer)
         .children(graph.nodes.iter().enumerate().map(|(i, node)| {
             let nid = node.id.clone();

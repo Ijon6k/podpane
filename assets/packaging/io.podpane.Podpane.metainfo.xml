@@ -14,8 +14,8 @@
     </p>
   </description>
   <launchable type="desktop-id">io.podpane.Podpane.desktop</launchable>
-  <url type="homepage">https://github.com/podpane/podpane</url>
-  <url type="bugtracker">https://github.com/podpane/podpane/issues</url>
+  <url type="homepage">https://github.com/ijon6k/podpane</url>
+  <url type="bugtracker">https://github.com/ijon6k/podpane/issues</url>
   <provides>
     <binary>podpane</binary>
   </provides>

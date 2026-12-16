@@ -45,6 +45,8 @@ fn main() -> Result<()> {
                         #[cfg(feature = "dev-fixtures")]
                         state.load_dev_fixtures();
                     });
+                    #[cfg(not(feature = "dev-fixtures"))]
+                    app_root.trigger_host_refresh(cx);
                 });
                 root
             })

@@ -10,9 +10,19 @@ use gpui_kit::{
     AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window, div, px,
 };
+use podpane_core::model::{ContainerId, ImageId, SshAuthMethod};
 use podpane_core::safety::WriteLockMode;
+use podpane_engine::{EngineError, SessionKey, SessionKind, SshRuntimeCredentials};
+use zeroize::Zeroizing;
 
-use crate::components::{IconButton, PaneButton, WriteLockPill};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerBulkAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+use crate::components::{BadgeTone, IconButton, PaneButton, StatusBadge, WriteLockPill};
 use crate::features::{
     containers::render_containers, deploy::render_deploy, home::render_home, images::render_images,
     monitoring::render_monitoring, networks::render_networks, pods::render_pods,
@@ -33,6 +43,9 @@ pub struct AppRoot {
     pub ssh_host_input: Entity<InputState>,
     pub ssh_port_input: Entity<InputState>,
     pub ssh_user_input: Entity<InputState>,
+    pub ssh_key_path_input: Entity<InputState>,
+    pub ssh_passphrase_input: Entity<InputState>,
+    pub ssh_password_input: Entity<InputState>,
     pub workload_search_input: Entity<InputState>,
     pub pull_image_input: Entity<InputState>,
     pub pull_platform_input: Entity<InputState>,
@@ -50,6 +63,7 @@ pub struct AppRoot {
     pub registry_user_input: Entity<InputState>,
     pub registry_secret_input: Entity<InputState>,
     pub custom_accent_input: Entity<InputState>,
+    pub host_rename_input: Entity<InputState>,
 }
 
 impl std::fmt::Debug for AppRoot {
@@ -71,6 +85,18 @@ impl AppRoot {
             input
         });
         let ssh_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("deploy"));
+        let ssh_key_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("~/.ssh/id_ed25519"));
+        let ssh_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Passphrase (optional)")
+        });
+        let ssh_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("SSH password")
+        });
         let workload_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, image, port..."));
         let pull_image_input = cx.new(|cx| {
@@ -102,6 +128,8 @@ impl AppRoot {
         });
         let custom_accent_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Accent #RRGGBB"));
+        let host_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Host display name"));
 
         Self {
             state,
@@ -111,6 +139,9 @@ impl AppRoot {
             ssh_host_input,
             ssh_port_input,
             ssh_user_input,
+            ssh_key_path_input,
+            ssh_passphrase_input,
+            ssh_password_input,
             workload_search_input,
             pull_image_input,
             pull_platform_input,
@@ -128,11 +159,445 @@ impl AppRoot {
             registry_user_input,
             registry_secret_input,
             custom_accent_input,
+            host_rename_input,
         }
     }
 
     pub fn state(&self) -> &Entity<AppState> {
         &self.state
+    }
+
+    pub fn trigger_host_refresh(&mut self, cx: &mut Context<Self>) {
+        let (host_opt, engine_opt, has_cached) = {
+            let s = self.state.read(cx);
+            let cached = s
+                .active_host()
+                .is_some_and(|h| s.host_snapshots.contains_key(&h.id) || !s.containers.is_empty());
+            (s.active_host().cloned(), s.engine.clone(), cached)
+        };
+        let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
+            return;
+        };
+
+        let host_label = host.label.clone();
+        if !has_cached {
+            let loading_msg = match &host.transport {
+                podpane_core::model::HostTransport::WslDistro { distro_name, .. } => format!(
+                    "Starting & connecting to WSL2 distro {distro_name} (cold boot may take ~15s)..."
+                ),
+                podpane_core::model::HostTransport::RemoteSsh { hostname, .. } => {
+                    format!("Connecting via SSH to {hostname} & probing container socket...")
+                }
+                _ => format!("Connecting to {host_label}..."),
+            };
+            self.state.update(cx, |s, _| {
+                s.host_loading = true;
+                s.loading_message = Some(loading_msg);
+            });
+            cx.notify();
+        }
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { engine.probe_and_snapshot(&host) });
+        cx.spawn(async move |this, cx| {
+            let snapshot = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                app_root.state.update(cx, |s, _| {
+                    s.apply_host_snapshot(snapshot);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_container_inspect(&mut self, id: ContainerId, cx: &mut Context<Self>) {
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        self.state.update(cx, |s, _| {
+            s.open_container_inspect_local(&id);
+        });
+        cx.notify();
+
+        let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            let inspect = engine.inspect_container(&host, &id).ok()?;
+            let diff = engine.container_changes(&host, &id).unwrap_or_default();
+            Some((id, inspect, diff))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some((id, inspect, diff)) = task.await {
+                let _ = this.update(cx, |app_root, cx| {
+                    app_root.state.update(cx, |s, _| {
+                        s.apply_container_inspect_result(&id, inspect, diff);
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_image_inspect(&mut self, id: ImageId, cx: &mut Context<Self>) {
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        self.state.update(cx, |s, _| {
+            s.open_image_inspect_local(&id);
+        });
+        cx.notify();
+
+        let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
+            return;
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { engine.inspect_image(&host, &id).ok().map(|p| (id, p)) });
+        cx.spawn(async move |this, cx| {
+            if let Some((id, (inspect, layers))) = task.await {
+                let _ = this.update(cx, |app_root, cx| {
+                    app_root.state.update(cx, |s, _| {
+                        s.apply_image_inspect_result(&id, inspect, layers);
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_container_logs(
+        &mut self,
+        id: ContainerId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        let Some(host) = host_opt else {
+            return;
+        };
+        let key = SessionKey::new(host.id.clone(), SessionKind::ContainerLogs, id.as_str());
+        let title = format!("Logs · {name}");
+        self.state.update(cx, |s, _| {
+            s.open_session(key.clone(), title);
+            s.push_session_line(&key, format!("# fetching logs for {name}..."));
+        });
+        cx.notify();
+
+        let Some(engine) = engine_opt else {
+            return;
+        };
+        let key_done = key;
+        let task = cx
+            .background_executor()
+            .spawn(async move { engine.fetch_container_logs(&host, &id, 100) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                app_root.state.update(cx, |s, _| match res {
+                    Ok(lines) => {
+                        for line in lines {
+                            s.push_session_line(&key_done, line);
+                        }
+                    }
+                    Err(err) => {
+                        s.push_session_line(&key_done, format!("# error: {err}"));
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_containers_action(
+        &mut self,
+        ids: Vec<ContainerId>,
+        action: ContainerBulkAction,
+        cx: &mut Context<Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            for id in &ids {
+                let res = match action {
+                    ContainerBulkAction::Start => engine.start_container(&host, id),
+                    ContainerBulkAction::Stop => engine.stop_container(&host, id),
+                    ContainerBulkAction::Restart => engine.restart_container(&host, id),
+                };
+                res?;
+            }
+            Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                match res {
+                    Ok(()) => app_root.trigger_host_refresh(cx),
+                    Err(EngineError::WriteLocked { .. }) => {
+                        app_root.state.update(cx, |s, _| {
+                            s.active_overlay = ActiveOverlay::SafeModeUnlock;
+                        });
+                    }
+                    Err(err) => {
+                        app_root.state.update(cx, |s, _| {
+                            s.status_notice = Some(err.to_string());
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_wsl_toggle(&mut self, distro: String, start: bool, cx: &mut Context<Self>) {
+        let engine_opt = self.state.read(cx).engine.clone();
+        let Some(engine) = engine_opt else {
+            return;
+        };
+        self.state.update(cx, |s, _| {
+            s.status_notice = Some(if start {
+                format!("Starting WSL2 distro {distro}...")
+            } else {
+                format!("Stopping WSL2 distro {distro}...")
+            });
+        });
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            if start {
+                engine.start_wsl_distro(&distro)
+            } else {
+                engine.stop_wsl_distro(&distro)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                match res {
+                    Ok(()) => app_root.trigger_host_refresh(cx),
+                    Err(diag) => {
+                        app_root.state.update(cx, |s, _| {
+                            s.active_diagnostic = Some(*diag);
+                            s.active_overlay = ActiveOverlay::EngineError;
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        let engine_opt = self.state.read(cx).engine.clone();
+        let Some(engine) = engine_opt else {
+            self.state.update(cx, |s, _| s.check_for_updates_manual());
+            cx.notify();
+            return;
+        };
+
+        self.state.update(cx, |s, _| {
+            s.update_checking = true;
+            s.update_check_status = "Checking GitHub releases...".to_string();
+        });
+        cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { engine.check_latest_release() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                app_root.state.update(cx, |s, _| {
+                    s.apply_update_check_result(result);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_ssh_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ssh_passphrase_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+        self.ssh_password_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+    }
+
+    pub fn trigger_enable_podman_socket(&mut self, cx: &mut Context<Self>) {
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
+            return;
+        };
+
+        let host_label = host.label.clone();
+        self.state.update(cx, |s, _| {
+            s.host_loading = true;
+            s.loading_message = Some(format!(
+                "Enabling podman.socket on {host_label} (systemctl --user enable --now podman.socket)..."
+            ));
+        });
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            engine.exec_host_command(&host, "systemctl --user enable --now podman.socket")
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                match res {
+                    Ok(exec) if exec.exit_code == 0 => {
+                        app_root.state.update(cx, |s, _| {
+                            s.status_notice =
+                                Some(format!("Podman user socket enabled on {host_label}"));
+                        });
+                    }
+                    Ok(exec) => {
+                        let detail = if exec.stderr.trim().is_empty() {
+                            format!("exit code {}", exec.exit_code)
+                        } else {
+                            exec.stderr.trim().to_string()
+                        };
+                        app_root.state.update(cx, |s, _| {
+                            s.status_notice = Some(format!(
+                                "Failed to enable podman.socket on {host_label}: {detail}"
+                            ));
+                        });
+                    }
+                    Err(err) => {
+                        app_root.state.update(cx, |s, _| {
+                            s.status_notice = Some(format!(
+                                "Failed to enable podman.socket on {host_label}: {err}"
+                            ));
+                        });
+                    }
+                }
+                app_root.trigger_host_refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_ssh_test(&mut self, cx: &mut Context<Self>) {
+        let alias_raw = self.ssh_alias_input.read(cx).value().trim().to_string();
+        let hostname = self.ssh_host_input.read(cx).value().trim().to_string();
+        let port = self
+            .ssh_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(22);
+        let user_raw = self.ssh_user_input.read(cx).value().trim().to_string();
+        let key_path_raw = self.ssh_key_path_input.read(cx).value().trim().to_string();
+        let passphrase_raw = self.ssh_passphrase_input.read(cx).value().to_string();
+        let password_raw = self.ssh_password_input.read(cx).value().to_string();
+
+        if hostname.is_empty() {
+            self.state.update(cx, |s, _| {
+                s.ssh_test_feedback =
+                    Some(Err("Host / IP is required before testing.".to_string()));
+            });
+            cx.notify();
+            return;
+        }
+
+        let alias = if alias_raw.is_empty() {
+            hostname.clone()
+        } else {
+            alias_raw
+        };
+        let user = if user_raw.is_empty() {
+            "root".to_string()
+        } else {
+            user_raw
+        };
+        let (method, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.ssh_auth_method, s.engine.clone())
+        };
+
+        if method == SshAuthMethod::KeyFile && key_path_raw.is_empty() {
+            self.state.update(cx, |s, _| {
+                s.ssh_test_feedback = Some(Err(
+                    "Private key path is required for SSH Key authentication.".to_string(),
+                ));
+            });
+            cx.notify();
+            return;
+        }
+        if method == SshAuthMethod::Password && password_raw.is_empty() {
+            self.state.update(cx, |s, _| {
+                s.ssh_test_feedback = Some(Err(
+                    "Password is required for Password authentication.".to_string(),
+                ));
+            });
+            cx.notify();
+            return;
+        }
+
+        let Some(engine) = engine_opt else {
+            self.state.update(cx, |s, _| {
+                s.ssh_test_feedback = Some(Err("Engine runtime unavailable.".to_string()));
+            });
+            cx.notify();
+            return;
+        };
+
+        let identity_file =
+            (!key_path_raw.is_empty()).then(|| std::path::PathBuf::from(key_path_raw));
+        let profile =
+            AppState::build_temp_ssh_profile(alias, hostname, port, user, method, identity_file);
+        let creds = SshRuntimeCredentials {
+            method,
+            passphrase: (!passphrase_raw.is_empty()).then(|| Zeroizing::new(passphrase_raw)),
+            password: (!password_raw.is_empty()).then(|| Zeroizing::new(password_raw)),
+        };
+
+        self.state.update(cx, |s, _| {
+            s.ssh_testing = true;
+            s.ssh_test_feedback = None;
+        });
+        cx.notify();
+
+        let profile_for_task = profile.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { engine.test_ssh_connection_with_creds(&profile_for_task, creds) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                app_root.state.update(cx, |s, _| {
+                    s.apply_ssh_test_result(&profile, result);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -158,6 +623,9 @@ impl Render for AppRoot {
             ssh_host_input: self.ssh_host_input.clone(),
             ssh_port_input: self.ssh_port_input.clone(),
             ssh_user_input: self.ssh_user_input.clone(),
+            ssh_key_path_input: self.ssh_key_path_input.clone(),
+            ssh_passphrase_input: self.ssh_passphrase_input.clone(),
+            ssh_password_input: self.ssh_password_input.clone(),
             pull_image_input: self.pull_image_input.clone(),
             pull_platform_input: self.pull_platform_input.clone(),
             volume_name_input: self.volume_name_input.clone(),
@@ -174,6 +642,7 @@ impl Render for AppRoot {
             registry_user_input: self.registry_user_input.clone(),
             registry_secret_input: self.registry_secret_input.clone(),
             custom_accent_input: self.custom_accent_input.clone(),
+            host_rename_input: self.host_rename_input.clone(),
         };
 
         let body_content = match state_snapshot.active_route {
@@ -232,8 +701,15 @@ impl Render for AppRoot {
             cx.notify();
         });
         let on_close_overlay = cx.listener(|this, _: &CloseOverlay, window, cx| {
-            if this.state.read(cx).active_overlay != ActiveOverlay::None {
-                this.state.update(cx, |s, _| s.close_overlay());
+            let current = this.state.read(cx).active_overlay;
+            if current != ActiveOverlay::None {
+                this.state.update(cx, |s, _| {
+                    s.close_overlay();
+                    s.ssh_test_feedback = None;
+                });
+                if current == ActiveOverlay::ConnectHost {
+                    this.clear_ssh_secret_inputs(window, cx);
+                }
                 this.focus_handle.focus(window, cx);
                 cx.notify();
             }
@@ -345,6 +821,18 @@ impl Render for AppRoot {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(8.0))
+                                                    .when(state_snapshot.host_loading, |actions| {
+                                                        let msg = state_snapshot
+                                                            .loading_message
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                "Connecting...".to_string()
+                                                            });
+                                                        actions.child(StatusBadge::new(
+                                                            msg,
+                                                            BadgeTone::Accent,
+                                                        ))
+                                                    })
                                                     .when(is_remote_ssh, |actions| {
                                                         actions.child(
                                                             WriteLockPill::new(

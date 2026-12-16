@@ -14,6 +14,28 @@ use crate::theme::PodpaneThemeExt;
 pub fn render_home(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) -> AnyElement {
     let tokens = cx.podpane_theme().tokens.clone();
 
+    if state.host_loading && state.containers.is_empty() {
+        let host_label = state
+            .active_host()
+            .map_or_else(|| "host".to_string(), |h| h.label.clone());
+        let subtitle = state.loading_message.clone().unwrap_or_else(|| {
+            "Probing engine socket, systemd, and running workloads...".to_string()
+        });
+        return div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(render_stats_row(state, cx))
+            .child(EmptyState::new(
+                IconName::Loader,
+                format!("Connecting to {host_label}..."),
+                subtitle,
+            ))
+            .into_any_element();
+    }
+
     if let Some(host) = state.active_host()
         && matches!(
             host.status,
@@ -360,15 +382,15 @@ fn render_socket_doctor_home(
             format!("WSL2 distro {host_label} is stopped"),
             format!("wsl.exe -d {host_label} -- true"),
         ),
-        (HostTransport::WslDistro { .. }, _) => (
-            format!("Container socket is inactive in {host_label}"),
-            "systemctl --user enable --now podman.socket".to_string(),
-        ),
         (_, HostStatus::Error(diag)) => (
             diag.title.clone(),
             diag.suggested_fix
                 .clone()
                 .unwrap_or_else(|| diag.endpoint.clone()),
+        ),
+        (HostTransport::WslDistro { .. }, HostStatus::SocketInactive) => (
+            format!("Container socket is inactive in {host_label}"),
+            "systemctl --user enable --now podman.socket".to_string(),
         ),
         _ => (
             format!("Socket inactive on {host_label}"),
@@ -376,6 +398,10 @@ fn render_socket_doctor_home(
         ),
     };
     let fix_for_copy = fix_cmd.clone();
+    let can_enable_podman = matches!(
+        &host.transport,
+        HostTransport::WslDistro { .. } | HostTransport::LocalUnixSocket { .. }
+    ) && fix_cmd.contains("podman.socket");
 
     div()
         .flex_1()
@@ -408,6 +434,25 @@ fn render_socket_doctor_home(
                         .child(title),
                 )
                 .child(div().flex_1())
+                .when(can_enable_podman, |banner| {
+                    banner.child(
+                        PaneButton::new(
+                            "doctor-enable-podman-btn",
+                            if state.host_loading {
+                                "Enabling..."
+                            } else {
+                                "Enable Podman Socket"
+                            },
+                        )
+                        .primary()
+                        .compact_height()
+                        .icon(IconName::Play)
+                        .disabled(state.host_loading)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_enable_podman_socket(cx);
+                        })),
+                    )
+                })
                 .child(
                     div()
                         .h(px(28.0))
@@ -450,17 +495,19 @@ fn render_socket_doctor_home(
             EmptyState::new(
                 IconName::Wrench,
                 format!("Waiting for engine socket on {host_label}"),
-                "Run the suggested command in your distro or host terminal, then retry.",
+                if can_enable_podman {
+                    "Click 'Enable Podman Socket' or run the command above in your terminal, then retry."
+                } else {
+                    "Run the suggested command in your distro or host terminal, then retry."
+                },
             )
             .action(
                 PaneButton::new("doctor-retry-btn", "Retry Connection")
                     .secondary()
                     .icon(IconName::RotateCw)
+                    .disabled(state.host_loading)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |s, _| {
-                            s.refresh_active_host();
-                        });
-                        cx.notify();
+                        this.trigger_host_refresh(cx);
                     })),
             ),
         )

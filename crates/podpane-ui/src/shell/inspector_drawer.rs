@@ -155,6 +155,7 @@ pub fn render_inspector_drawer(
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, _| {
                                         s.active_session_id = Some(sid.clone());
@@ -175,6 +176,7 @@ pub fn render_inspector_drawer(
                                         .id(format!("close-tab-{}", session.id))
                                         .p(px(2.0))
                                         .rounded(px(4.0))
+                                        .cursor_pointer()
                                         .hover(|s| s.bg(tokens.bg_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -227,6 +229,7 @@ pub fn render_inspector_drawer(
                             .rounded(tokens.radius_kbd)
                             .text_size(px(11.0))
                             .text_color(tokens.text_secondary)
+                            .cursor_pointer()
                             .hover(|s| s.bg(tokens.bg_hover))
                             .flex()
                             .items_center()
@@ -248,6 +251,7 @@ pub fn render_inspector_drawer(
                             } else {
                                 tokens.text_secondary
                             })
+                            .cursor_pointer()
                             .hover(|s| s.bg(tokens.bg_hover))
                             .flex()
                             .items_center()
@@ -266,6 +270,7 @@ pub fn render_inspector_drawer(
                             .rounded(tokens.radius_kbd)
                             .text_size(px(11.0))
                             .text_color(tokens.text_secondary)
+                            .cursor_pointer()
                             .hover(|s| s.bg(tokens.bg_hover))
                             .flex()
                             .items_center()
@@ -302,6 +307,7 @@ pub fn render_inspector_drawer(
                             .text_size(px(11.0))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(tokens.text_secondary)
+                            .cursor_pointer()
                             .hover(|s| s.bg(tokens.bg_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |s, _| s.close_all_sessions());
@@ -387,6 +393,7 @@ pub fn render_inspector_drawer(
                                                     .id(format!("env-reveal-{}", row.key))
                                                     .p(px(3.0))
                                                     .rounded(px(4.0))
+                                                    .cursor_pointer()
                                                     .hover(|s| s.bg(tokens.bg_hover))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.state.update(cx, |s, _| {

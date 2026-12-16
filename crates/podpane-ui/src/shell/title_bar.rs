@@ -1,8 +1,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    App, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, TestSupportExt as _, Window, div, px, transparent_black,
+    App, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px, transparent_black,
 };
 
 use crate::components::{IconButton, KeyCap};
@@ -92,6 +92,10 @@ pub fn render_window_title_bar(
                 div()
                     .id("cmd-palette-trigger")
                     .test_support()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.prevent_default();
+                    })
                     .w(px(260.0))
                     .h(px(24.0))
                     .pl(px(8.0))
@@ -103,10 +107,15 @@ pub fn render_window_title_bar(
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .cursor_pointer()
                     .hover(|s| s.bg(tokens.bg_hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.state.update(cx, |s, _| {
                             s.active_overlay = ActiveOverlay::CommandPalette;
+                        });
+                        this.command_input.update(cx, |i, cx| {
+                            i.set_value("", window, cx);
+                            i.focus(window, cx);
                         });
                         cx.notify();
                     }))
@@ -131,7 +140,7 @@ pub fn render_window_title_bar(
                     .child(
                         IconButton::new("titlebar-activity-btn", IconName::Activity)
                             .active(has_tasks || active_overlay == ActiveOverlay::Activity)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.state.update(cx, |s, _| {
                                     s.active_overlay =
                                         if s.active_overlay == ActiveOverlay::Activity {
@@ -140,6 +149,10 @@ pub fn render_window_title_bar(
                                             ActiveOverlay::Activity
                                         };
                                 });
+                                if this.state.read(cx).active_overlay == ActiveOverlay::Activity {
+                                    use gpui_kit::Focusable as _;
+                                    this.focus_handle(cx).focus(window, cx);
+                                }
                                 cx.notify();
                             })),
                     )

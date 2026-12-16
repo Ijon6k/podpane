@@ -38,6 +38,9 @@ pub struct OverlayInputs {
     pub ssh_host_input: Entity<InputState>,
     pub ssh_port_input: Entity<InputState>,
     pub ssh_user_input: Entity<InputState>,
+    pub ssh_key_path_input: Entity<InputState>,
+    pub ssh_passphrase_input: Entity<InputState>,
+    pub ssh_password_input: Entity<InputState>,
     pub pull_image_input: Entity<InputState>,
     pub pull_platform_input: Entity<InputState>,
     pub volume_name_input: Entity<InputState>,
@@ -54,6 +57,7 @@ pub struct OverlayInputs {
     pub registry_user_input: Entity<InputState>,
     pub registry_secret_input: Entity<InputState>,
     pub custom_accent_input: Entity<InputState>,
+    pub host_rename_input: Entity<InputState>,
 }
 
 pub fn render_active_overlay(
@@ -70,8 +74,15 @@ pub fn render_active_overlay(
         .absolute()
         .inset_0()
         .bg(cx.podpane_theme().tokens.overlay_scrim)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.state.update(cx, |s, _| s.close_overlay());
+        .on_click(cx.listener(|this, _, window, cx| {
+            let was_connect_host = this.state.read(cx).active_overlay == ActiveOverlay::ConnectHost;
+            this.state.update(cx, |s, _| {
+                s.close_overlay();
+                s.ssh_test_feedback = None;
+            });
+            if was_connect_host {
+                this.clear_ssh_secret_inputs(window, cx);
+            }
             cx.notify();
         }));
 
@@ -80,7 +91,7 @@ pub fn render_active_overlay(
         ActiveOverlay::CommandPalette => {
             command_palette::render_command_palette(state, &inputs.command_input, cx)
         }
-        ActiveOverlay::HostSwitcher => host_switcher::render_host_switcher(state, cx),
+        ActiveOverlay::HostSwitcher => host_switcher::render_host_switcher(state, inputs, cx),
         ActiveOverlay::ConnectHost => connect_host::render_connect_host(state, inputs, cx),
         ActiveOverlay::SafeModeUnlock => safe_mode::render_safe_mode_unlock(state, cx),
         ActiveOverlay::Activity => activity::render_activity_popover(state, cx),

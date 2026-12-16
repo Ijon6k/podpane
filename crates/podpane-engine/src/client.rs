@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use podpane_core::model::{
     ContainerId, ContainerInspect, ContainerMetricsSample, ContainerSummary, EngineEvent, ImageId,
-    ImageInspect, ImageLayer, ImageSummary, NetworkId, NetworkSummary, PruneDryRunPlan,
-    RuntimeKind, StorageBreakdown, VolumeSummary, WritableDiffEntry,
+    ImageInspect, ImageLayer, ImageSummary, NetworkId, NetworkSummary, ProcessEntry,
+    PruneDryRunPlan, RuntimeKind, StorageBreakdown, VolumeSummary, WritableDiffEntry,
 };
 use podpane_core::safety::{EngineOperation, WriteLockGuard, WriteLockMode};
 use podpane_platform::ssh::shell_escape;
@@ -85,6 +85,11 @@ pub trait ContainerEngine: Send + Sync + std::fmt::Debug {
         &self,
         id: &ContainerId,
     ) -> Result<ContainerMetricsSample, EngineError>;
+    async fn container_top(
+        &self,
+        id: &ContainerId,
+        container_name: &str,
+    ) -> Result<Vec<ProcessEntry>, EngineError>;
     async fn stream_events(&self, limit: Option<usize>) -> Result<Vec<EngineEvent>, EngineError>;
     async fn list_images(&self) -> Result<Vec<ImageSummary>, EngineError>;
     async fn inspect_image(&self, id: &ImageId) -> Result<ImageInspect, EngineError>;
@@ -250,6 +255,15 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
     ) -> Result<ContainerMetricsSample, EngineError> {
         self.authorize(EngineOperation::StreamStats)?;
         self.inner.container_stats(id).await
+    }
+
+    async fn container_top(
+        &self,
+        id: &ContainerId,
+        container_name: &str,
+    ) -> Result<Vec<ProcessEntry>, EngineError> {
+        self.authorize(EngineOperation::Inspect)?;
+        self.inner.container_top(id, container_name).await
     }
 
     async fn stream_events(&self, limit: Option<usize>) -> Result<Vec<EngineEvent>, EngineError> {

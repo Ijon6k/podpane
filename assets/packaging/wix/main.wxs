@@ -26,7 +26,7 @@
     <Media Id='1' Cabinet='podpane.cab' EmbedCab='yes' />
     <Icon Id='PodpaneIcon.exe' SourceFile='assets\packaging\podpane.ico' />
     <Property Id='ARPPRODUCTICON' Value='PodpaneIcon.exe' />
-    <Property Id='ARPHELPLINK' Value='https://github.com/podpane/podpane' />
+    <Property Id='ARPHELPLINK' Value='https://github.com/ijon6k/podpane' />
 
     <Directory Id='TARGETDIR' Name='SourceDir'>
       <Directory Id='LocalAppDataFolder'>

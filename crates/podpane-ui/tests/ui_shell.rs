@@ -8,7 +8,7 @@ use podpane_core::model::{
     ContainerId, ContainerState, ContainerSummary, DiskUsageCategory, EngineEvent, EventSeverity,
     HostId, HostProfile, HostTransport, ImageId, ImageSummary, NetworkDriver, NetworkId,
     NetworkSummary, PodId, PodSummary, PortBinding, ProcessEntry, QuadletKind, QuadletUnit,
-    RuntimeKind, SystemdScope, VolumeSummary,
+    RuntimeKind, SshAuthMethod, SystemdScope, VolumeSummary,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_core::theme::{BackdropStyle, PodpaneTheme};
@@ -865,4 +865,194 @@ fn crash_report_modal_renders_sanitized_summary_and_dismisses(cx: &mut TestAppCo
     .unwrap();
 
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[gpui_kit::test]
+fn connect_host_ssh_auth_tabs_and_remember_toggle(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.active_overlay = ActiveOverlay::ConnectHost;
+                s.set_ssh_auth_method(SshAuthMethod::Auto);
+                s.ssh_remember_secret = false;
+            });
+        });
+
+        window.render_frame(cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).ssh_auth_method,
+            SshAuthMethod::Auto
+        );
+
+        window.click("ssh-auth-key", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).ssh_auth_method,
+            SshAuthMethod::KeyFile
+        );
+        assert!(!root.read(cx).state().read(cx).ssh_remember_secret);
+
+        window.click("ssh-remember-toggle", cx);
+        assert!(root.read(cx).state().read(cx).ssh_remember_secret);
+
+        window.click("ssh-auth-password", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).ssh_auth_method,
+            SshAuthMethod::Password
+        );
+
+        window.click("ssh-auth-auto", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).ssh_auth_method,
+            SshAuthMethod::Auto
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn titlebar_controls_and_podman_enable_button_respond(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Collapse sidebar button
+        assert!(!root.read(cx).state().read(cx).sidebar_collapsed);
+        window.click("collapse-sidebar-btn", cx);
+        assert!(root.read(cx).state().read(cx).sidebar_collapsed);
+
+        // Command palette trigger
+        window.click("cmd-palette-trigger", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::CommandPalette
+        );
+
+        // Activity popover button
+        window.click("titlebar-activity-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::Activity
+        );
+
+        // Theme button
+        let theme_before = cx.podpane_theme().theme.name.clone();
+        window.click("titlebar-theme-btn", cx);
+        assert_ne!(cx.podpane_theme().theme.name, theme_before);
+
+        // Settings button
+        window.click("titlebar-settings-btn", cx);
+        assert!(matches!(
+            root.read(cx).state().read(cx).active_route,
+            AppRoute::Settings(_)
+        ));
+
+        // Navigate back to Home and verify 1-click Enable Podman Socket button renders on SocketInactive WSL host
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.navigate(AppRoute::Home);
+                let mut wsl = HostProfile::new(
+                    HostId::new("wsl:FedoraLinux-44"),
+                    "FedoraLinux-44",
+                    RuntimeKind::PodmanRootless,
+                    HostTransport::WslDistro {
+                        distro_name: "FedoraLinux-44".to_string(),
+                        socket_path: "/var/run/docker.sock".to_string(),
+                    },
+                );
+                wsl.status = podpane_core::model::HostStatus::SocketInactive;
+                s.hosts = vec![wsl];
+                s.active_host_id = Some(HostId::new("wsl:FedoraLinux-44"));
+                s.engine = None;
+                s.host_loading = false;
+            });
+        });
+
+        window.render_frame(cx);
+        window.click("doctor-enable-podman-btn", cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn host_switcher_three_dot_menu_renames_and_deletes_host(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let host_id = root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.add_ssh_host(
+                    "homeserver".to_string(),
+                    "192.168.1.44".to_string(),
+                    22,
+                    "pixy".to_string(),
+                );
+                s.hosts
+                    .iter()
+                    .find(|h| h.label == "homeserver")
+                    .expect("homeserver host added")
+                    .id
+                    .clone()
+            })
+        });
+
+        window.render_frame(cx);
+        window.click("host-switcher-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::HostSwitcher
+        );
+
+        let menu_id = format!("host-menu-{}", host_id.as_str());
+        let rename_btn_id = format!("host-rename-btn-{}", host_id.as_str());
+        let rename_save_id = format!("host-rename-save-{}", host_id.as_str());
+        let delete_btn_id = format!("host-delete-btn-{}", host_id.as_str());
+
+        window.click(menu_id.clone(), cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).host_menu_open.as_ref(),
+            Some(&host_id)
+        );
+
+        window.click(rename_btn_id, cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).renaming_host_id.as_ref(),
+            Some(&host_id)
+        );
+
+        root.update(cx, |app_root, cx| {
+            app_root.host_rename_input.update(cx, |i, cx| {
+                i.set_value("nas-lab", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click(rename_save_id, cx);
+
+        let renamed_label = root
+            .read(cx)
+            .state()
+            .read(cx)
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .expect("host still present after rename")
+            .label
+            .clone();
+        assert_eq!(renamed_label, "nas-lab");
+
+        window.click(menu_id, cx);
+        window.click(delete_btn_id, cx);
+        assert!(
+            !root
+                .read(cx)
+                .state()
+                .read(cx)
+                .hosts
+                .iter()
+                .any(|h| h.id == host_id)
+        );
+    })
+    .unwrap();
 }

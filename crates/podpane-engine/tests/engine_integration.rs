@@ -937,6 +937,10 @@ fn phase6_zip_security_file_policy_prune_and_topology() {
         linger_status: LingerStatus::Enabled,
         telemetry: HostTelemetry::default(),
         diagnostic: None,
+        resolved_socket_path: None,
+        storage_breakdown: Default::default(),
+        top_processes: Vec::new(),
+        engine_events: Vec::new(),
     };
 
     let plan = calculate_dry_run_prune(
@@ -1008,4 +1012,275 @@ fn engine_manager_missing_socket_and_timeout_diagnostic() {
     );
     assert!(!timeout_diag.title.is_empty());
     assert!(!timeout_diag.raw_message.is_empty());
+}
+
+#[test]
+fn updater_compares_semver_and_handles_github_payload() {
+    use podpane_engine::{
+        GITHUB_RELEASES_LATEST_URL, UpdateCheckOutcome, compare_release_version, parse_semver,
+    };
+
+    assert_eq!(
+        GITHUB_RELEASES_LATEST_URL,
+        "https://api.github.com/repos/ijon6k/podpane/releases/latest"
+    );
+    assert_eq!(parse_semver("0.1.0"), Some((0, 1, 0)));
+    assert_eq!(parse_semver("v1.2.3-rc.1"), Some((1, 2, 3)));
+    assert_eq!(parse_semver("invalid"), None);
+
+    assert_eq!(
+        compare_release_version("0.1.0", "v0.1.0", None).unwrap(),
+        UpdateCheckOutcome::UpToDate {
+            current: "0.1.0".to_string(),
+            latest: "0.1.0".to_string(),
+        }
+    );
+    assert_eq!(
+        compare_release_version(
+            "0.1.0",
+            "v0.2.0",
+            Some("https://github.com/ijon6k/podpane/releases/tag/v0.2.0".to_string()),
+        )
+        .unwrap(),
+        UpdateCheckOutcome::UpdateAvailable {
+            current: "0.1.0".to_string(),
+            latest: "0.2.0".to_string(),
+            release_url: "https://github.com/ijon6k/podpane/releases/tag/v0.2.0".to_string(),
+        }
+    );
+    assert!(compare_release_version("0.1.0", "not-a-tag", None).is_err());
+}
+
+#[test]
+fn ssh_runtime_credentials_debug_redacts_secrets() {
+    use podpane_core::model::SshAuthMethod;
+    use podpane_engine::SshRuntimeCredentials;
+    use zeroize::Zeroizing;
+
+    let creds = SshRuntimeCredentials {
+        method: SshAuthMethod::Password,
+        passphrase: Some(Zeroizing::new("super-secret-passphrase".to_string())),
+        password: Some(Zeroizing::new("super-secret-password".to_string())),
+    };
+    let rendered = format!("{creds:?}");
+    assert!(rendered.contains("[REDACTED]"));
+    assert!(!rendered.contains("super-secret-passphrase"));
+    assert!(!rendered.contains("super-secret-password"));
+}
+
+#[test]
+fn ssh_classify_key_load_error_messages() {
+    use std::path::Path;
+
+    use podpane_engine::ssh::session::classify_key_load_error;
+
+    let key = Path::new("/home/deploy/.ssh/id_ed25519");
+
+    let missing = classify_key_load_error(key, false, "No such file or directory (os error 2)");
+    assert!(missing.to_string().contains("not found"));
+
+    let needs_pp = classify_key_load_error(key, false, "KeyIsEncrypted");
+    assert!(needs_pp.to_string().contains("requires a passphrase"));
+
+    let bad_pp = classify_key_load_error(key, true, "failed to decrypt private key cipher");
+    assert!(bad_pp.to_string().contains("incorrect passphrase"));
+}
+
+#[test]
+fn engine_manager_stores_ephemeral_ssh_credentials_in_memory() {
+    use podpane_core::model::SshAuthMethod;
+    use podpane_engine::{EngineManager, SshRuntimeCredentials};
+    use zeroize::Zeroizing;
+
+    let manager = EngineManager::new().unwrap();
+    let host_id = HostId::new("ssh:home-srv");
+    let creds = SshRuntimeCredentials {
+        method: SshAuthMethod::Password,
+        passphrase: None,
+        password: Some(Zeroizing::new("ephemeral-only-secret".to_string())),
+    };
+    manager
+        .set_ssh_credentials(&host_id, "home-srv", None, creds, false)
+        .unwrap();
+    assert!(manager.has_ephemeral_credentials(&host_id));
+}
+
+#[test]
+fn ssh_default_auto_key_candidates_returns_ed25519_then_rsa() {
+    use podpane_engine::ssh::session::default_auto_key_candidates;
+    use podpane_platform::ssh::default_ssh_dir;
+
+    if default_ssh_dir().is_some() {
+        let candidates = default_auto_key_candidates();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].ends_with("id_ed25519"));
+        assert!(candidates[1].ends_with("id_rsa"));
+    }
+}
+
+#[test]
+fn wsl_and_ssh_fallback_chains_and_diagnostics() {
+    use podpane_engine::ssh::{HostKeyStatus, verify_known_hosts_str};
+    use podpane_engine::transport::ssh::{
+        RemoteSocketProbe, dial_stdio_fallback_commands, parse_remote_socket_probe_output,
+    };
+    use podpane_engine::transport::wsl::build_wsl_relay_command;
+
+    let podman_relay = build_wsl_relay_command("/run/user/1000/podman/podman.sock");
+    assert!(podman_relay.contains("socat STDIO"));
+    assert!(podman_relay.contains("python3"));
+    assert!(podman_relay.contains("podman system dial-stdio"));
+    assert!(podman_relay.contains("docker system dial-stdio"));
+
+    assert_eq!(
+        parse_remote_socket_probe_output(
+            "PODMAN_UID=/run/user/1000/podman/podman.sock\nDOCKER_ROOTFUL=/var/run/docker.sock\n"
+        ),
+        RemoteSocketProbe::Accessible {
+            path: "/run/user/1000/podman/podman.sock".to_string(),
+            runtime: RuntimeKind::PodmanRootless,
+        }
+    );
+    assert_eq!(
+        parse_remote_socket_probe_output("DOCKER_ROOTFUL=/var/run/docker.sock\n"),
+        RemoteSocketProbe::Accessible {
+            path: "/var/run/docker.sock".to_string(),
+            runtime: RuntimeKind::Docker,
+        }
+    );
+    assert_eq!(
+        parse_remote_socket_probe_output("DOCKER_PERM_DENIED=/var/run/docker.sock\n"),
+        RemoteSocketProbe::PermissionDenied {
+            path: "/var/run/docker.sock".to_string(),
+            runtime: RuntimeKind::Docker,
+        }
+    );
+    assert_eq!(
+        parse_remote_socket_probe_output(""),
+        RemoteSocketProbe::NotFound
+    );
+
+    let kh = "192.168.1.44 ssh-rsa AAAA";
+    assert_eq!(
+        verify_known_hosts_str(kh, "192.168.1.44", 22, "rsa-sha2-512", "AAAA").unwrap(),
+        HostKeyStatus::Trusted
+    );
+
+    assert_eq!(
+        dial_stdio_fallback_commands(true),
+        ["podman system dial-stdio", "docker system dial-stdio"]
+    );
+    assert_eq!(
+        dial_stdio_fallback_commands(false),
+        ["docker system dial-stdio", "podman system dial-stdio"]
+    );
+
+    let probe = WslProbeResult::new("FedoraLinux-44", true, false, None).with_details(None, true);
+    let diag = diagnose_error(
+        "FedoraLinux-44",
+        "wsl://FedoraLinux-44/var/run/docker.sock",
+        "No accessible container socket found; podman user socket is inactive",
+        Some(&probe),
+        None,
+    );
+    assert_eq!(diag.code, "WSL_PODMAN_SOCKET_INACTIVE");
+    assert_eq!(
+        diag.suggested_fix.as_deref(),
+        Some("systemctl --user enable --now podman.socket")
+    );
+}
+
+#[derive(Debug)]
+struct MockKeepAliveConnector {
+    connect_calls: Arc<AtomicUsize>,
+    stream: tokio::sync::Mutex<Option<tokio::io::DuplexStream>>,
+}
+
+#[async_trait::async_trait]
+impl podpane_engine::transport::StreamConnector for MockKeepAliveConnector {
+    async fn connect(
+        &self,
+    ) -> Result<Box<dyn podpane_engine::transport::AsyncEngineStream>, EngineError> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        let stream = self
+            .stream
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| EngineError::Transport("mock stream exhausted".to_string()))?;
+        Ok(Box::new(stream))
+    }
+
+    fn endpoint_label(&self) -> String {
+        "mock://keepalive".to_string()
+    }
+}
+
+#[tokio::test]
+async fn http_client_reuses_keep_alive_connection_and_decodes_container_top() {
+    let (client_stream, mut server_stream) = tokio::io::duplex(8192);
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let connector = MockKeepAliveConnector {
+        connect_calls: Arc::clone(&connect_calls),
+        stream: tokio::sync::Mutex::new(Some(client_stream)),
+    };
+
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0_u8; 4096];
+        let mut pending = String::new();
+        for _ in 0..2 {
+            while !pending.contains("\r\n\r\n") {
+                let n = server_stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            let end_idx = pending.find("\r\n\r\n").unwrap() + 4;
+            let req = pending[..end_idx].to_string();
+            pending.drain(..end_idx);
+
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, extra_headers, body) = if first_line.starts_with("GET /_ping") {
+                ("200 OK", "Server: Libpod/5.8.9\r\n", b"OK".to_vec())
+            } else if first_line.starts_with("GET /containers/c1/top") {
+                let json = r#"{"Titles":["USER","PID","%CPU","%MEM","COMMAND"],"Processes":[["root","42","1.5","0.8","nginx -g daemon off;"]]}"#;
+                (
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    json.as_bytes().to_vec(),
+                )
+            } else {
+                ("404 Not Found", "", b"not found".to_vec())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            );
+            server_stream.write_all(resp.as_bytes()).await.unwrap();
+            server_stream.write_all(&body).await.unwrap();
+            server_stream.flush().await.unwrap();
+        }
+    });
+
+    let client = HttpEngineClient::new(connector, RuntimeKind::PodmanRootless);
+    let ping = client.ping().await.unwrap();
+    assert_eq!(ping.runtime, RuntimeKind::PodmanRootless);
+
+    let procs = client
+        .container_top(&ContainerId::new("c1"), "web")
+        .await
+        .unwrap();
+    assert_eq!(procs.len(), 1);
+    assert_eq!(procs[0].container_name, "web");
+    assert_eq!(procs[0].pid, "42");
+    assert_eq!(procs[0].user, "root");
+    assert_eq!(procs[0].cpu, "1.5");
+    assert_eq!(procs[0].memory, "0.8");
+    assert_eq!(procs[0].command, "nginx -g daemon off;");
+
+    assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
+    drop(client);
+    server_task.await.unwrap();
 }

@@ -10,6 +10,7 @@ pub mod podman;
 pub mod pty;
 pub mod ssh;
 pub mod transport;
+pub mod updater;
 
 pub use client::{
     ContainerEngine, CreateNetworkSpec, ExecResult, GuardedEngine, LogOptions, PingInfo,
@@ -34,4 +35,9 @@ pub use podman::{
 pub use pty::{
     DEFAULT_SCROLLBACK_LINES, EnvEntry, SessionKey, SessionKind, SessionMultiplexer,
     TerminalSession, is_sensitive_env_key,
+};
+pub use ssh::SshRuntimeCredentials;
+pub use updater::{
+    GITHUB_RELEASES_LATEST_URL, UpdateCheckOutcome, compare_release_version, fetch_latest_release,
+    parse_semver,
 };

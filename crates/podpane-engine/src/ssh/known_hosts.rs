@@ -39,6 +39,13 @@ pub fn compute_sha256_fingerprint(public_key_blob: &[u8]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
 }
 
+fn normalize_key_type(key_type: &str) -> &str {
+    match key_type {
+        "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
+        other => other,
+    }
+}
+
 pub fn compute_sha256_fingerprint_from_base64(
     key_blob_base64: &str,
 ) -> Result<String, EngineError> {
@@ -134,7 +141,9 @@ pub fn verify_known_hosts_str(
             continue;
         }
         if let Ok(expected_fp) = compute_sha256_fingerprint_from_base64(line_key_blob) {
-            if line_key_type == key_type && expected_fp == actual_fp {
+            if normalize_key_type(line_key_type) == normalize_key_type(key_type)
+                && expected_fp == actual_fp
+            {
                 return Ok(HostKeyStatus::Trusted);
             }
             if mismatch.is_none() {

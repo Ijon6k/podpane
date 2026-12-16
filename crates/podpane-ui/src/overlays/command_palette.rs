@@ -222,6 +222,7 @@ pub fn render_command_palette(
                                 .flex()
                                 .items_center()
                                 .gap(px(10.0))
+                                .cursor_pointer()
                                 .hover(|s| s.bg(tokens.bg_hover))
                                 .on_click(cx.listener(move |this, _, window: &mut Window, cx| {
                                     match action {

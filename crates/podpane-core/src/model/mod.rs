@@ -12,7 +12,7 @@ pub use container::{
     StackGroup, WritableDiffEntry, WritableDiffKind,
 };
 pub use diagnostic::DiagnosticError;
-pub use host::{HostId, HostProfile, HostStatus, HostTransport, RuntimeKind};
+pub use host::{HostId, HostProfile, HostStatus, HostTransport, RuntimeKind, SshAuthMethod};
 pub use image::{ImageId, ImageInspect, ImageLayer, ImageSummary};
 pub use network::{AttachedEndpoint, IpamConfig, NetworkDriver, NetworkId, NetworkSummary};
 pub use pod::{

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,8 +9,8 @@ use podpane_core::model::{
     HostId, HostProfile, HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect,
     ImageLayer, ImageSummary, LingerStatus, NetworkDriver, NetworkId, NetworkSummary, PodId,
     PodSummary, ProcessEntry, PruneDryRunPlan, QuadletKind, QuadletUnit, RuntimeKind,
-    StorageBreakdown, SystemdActiveState, SystemdScope, VolumeFileKind, VolumeFileNode,
-    VolumeSummary, WritableDiffEntry, WritableDiffKind,
+    SshAuthMethod, StorageBreakdown, SystemdActiveState, SystemdScope, VolumeFileKind,
+    VolumeFileNode, VolumeSummary, WritableDiffEntry,
 };
 use podpane_core::quadlet::{
     QuadletSpec, generate_quadlet_ini, parse_quadlet_ini, quadlet_to_systemd_service,
@@ -23,15 +23,17 @@ use podpane_core::theme::PodpaneTheme;
 use podpane_engine::{
     ComposeAction, CreateNetworkSpec, CreatePodSpec, EngineError, EngineManager, FileEditability,
     HostKeyPromptInfo, HostSnapshot, PodAction, PruneFilterOptions, SessionKey, SessionKind,
-    SessionMultiplexer, StaticRuntime, StaticSiteSpec, SystemdAction, TopologyGraph, TopologyMode,
-    build_compose_command, build_git_clone_command, build_git_pull_rebuild_command,
-    build_save_quadlet_path, build_systemctl_command, build_topology_graph,
-    calculate_dry_run_prune, check_stack_file_editable, diagnose_error, generate_static_dockerfile,
-    reconstruct_run_command,
+    SessionMultiplexer, SshRuntimeCredentials, StaticRuntime, StaticSiteSpec, SystemdAction,
+    TopologyGraph, TopologyMode, UpdateCheckOutcome, build_compose_command,
+    build_git_clone_command, build_git_pull_rebuild_command, build_save_quadlet_path,
+    build_systemctl_command, build_topology_graph, calculate_dry_run_prune,
+    check_stack_file_editable, generate_static_dockerfile, reconstruct_run_command,
 };
 use podpane_platform::AppPaths;
 use podpane_platform::discovery::discover_local_hosts;
 use podpane_platform::keyring::{CredentialStore, NativeKeyringStore, registry_token_account};
+use podpane_platform::ssh::expand_tilde_path;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_KUBE_YAML: &str = "\
 apiVersion: v1
@@ -443,6 +445,9 @@ pub struct AppState {
     pub drawer_drag_start_y: f32,
     pub drawer_drag_start_height: f32,
     pub hosts: Vec<HostProfile>,
+    pub host_snapshots: HashMap<HostId, HostSnapshot>,
+    pub host_menu_open: Option<HostId>,
+    pub renaming_host_id: Option<HostId>,
     pub active_host_id: Option<HostId>,
     pub write_lock: WriteLockMode,
     pub telemetry: HostTelemetry,
@@ -454,6 +459,10 @@ pub struct AppState {
     pub tasks: Vec<BackgroundTask>,
     pub active_overlay: ActiveOverlay,
     pub connect_mode: ConnectHostMode,
+    pub ssh_auth_method: SshAuthMethod,
+    pub ssh_remember_secret: bool,
+    pub ssh_testing: bool,
+    pub ssh_test_feedback: Option<Result<String, String>>,
     pub ssh_config_path_label: String,
     pub discovered_ssh_hosts: Vec<SshHostEntry>,
     pub container_count: usize,
@@ -556,6 +565,12 @@ pub struct AppState {
     pub topology_pan_x: f32,
     pub topology_pan_y: f32,
     pub selected_topology_node: Option<String>,
+    pub topology_dragging: bool,
+    pub topology_drag_last_x: f32,
+    pub topology_drag_last_y: f32,
+    pub host_loading: bool,
+    pub loading_message: Option<String>,
+    pub update_checking: bool,
     pub settings: AppSettings,
     pub settings_path: Option<PathBuf>,
     pub app_paths: Option<AppPaths>,
@@ -563,6 +578,7 @@ pub struct AppState {
     pub theme_import_draft: String,
     pub theme_import_validation: Result<PodpaneTheme, String>,
     pub update_check_status: String,
+    pub latest_release_url: Option<String>,
     pub exported_theme_json: Option<String>,
 }
 
@@ -600,6 +616,9 @@ impl AppState {
             drawer_drag_start_y: 0.0,
             drawer_drag_start_height: 214.0,
             hosts,
+            host_snapshots: HashMap::new(),
+            host_menu_open: None,
+            renaming_host_id: None,
             active_host_id,
             write_lock: WriteLockMode::ReadOnly,
             telemetry: HostTelemetry::default(),
@@ -611,6 +630,10 @@ impl AppState {
             tasks: Vec::new(),
             active_overlay: ActiveOverlay::None,
             connect_mode: ConnectHostMode::RemoteSsh,
+            ssh_auth_method: SshAuthMethod::Auto,
+            ssh_remember_secret: false,
+            ssh_testing: false,
+            ssh_test_feedback: None,
             ssh_config_path_label,
             discovered_ssh_hosts,
             container_count: 0,
@@ -713,6 +736,12 @@ impl AppState {
             topology_pan_x: 0.0,
             topology_pan_y: 0.0,
             selected_topology_node: None,
+            topology_dragging: false,
+            topology_drag_last_x: 0.0,
+            topology_drag_last_y: 0.0,
+            host_loading: false,
+            loading_message: None,
+            update_checking: false,
             settings: default_settings,
             settings_path: None,
             app_paths: None,
@@ -720,6 +749,7 @@ impl AppState {
             theme_import_draft: sample_theme_json,
             theme_import_validation: Ok(PodpaneTheme::dark_obsidian()),
             update_check_status: "Up to date (local release check)".to_string(),
+            latest_release_url: None,
             exported_theme_json: None,
         }
     }
@@ -738,8 +768,67 @@ impl AppState {
             } else {
                 WriteLockMode::UnlockedSession
             };
-            self.active_host_id = Some(id);
+            self.active_host_id = Some(id.clone());
             self.active_overlay = ActiveOverlay::None;
+            self.host_menu_open = None;
+            self.renaming_host_id = None;
+            self.host_loading = false;
+            self.loading_message = None;
+            self.inspected_container = None;
+            self.inspected_image = None;
+            if let Some(cached) = self.host_snapshots.get(&id).cloned() {
+                self.apply_snapshot_fields(&cached);
+            }
+        }
+    }
+
+    pub fn rename_host(&mut self, host_id: &HostId, new_label: String) {
+        let trimmed = new_label.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(host) = self.hosts.iter_mut().find(|h| &h.id == host_id) {
+            host.label = trimmed.to_string();
+        }
+        self.renaming_host_id = None;
+        self.host_menu_open = None;
+        self.status_notice = Some(format!("Renamed host to {trimmed}"));
+    }
+
+    pub fn remove_host(&mut self, host_id: &HostId) {
+        let removed_label = self
+            .hosts
+            .iter()
+            .find(|h| &h.id == host_id)
+            .map(|h| h.label.clone());
+        self.hosts.retain(|h| &h.id != host_id);
+        self.host_snapshots.remove(host_id);
+        if let Some(engine) = &self.engine {
+            engine.remove_host_resources(host_id);
+        }
+        if self.host_menu_open.as_ref() == Some(host_id) {
+            self.host_menu_open = None;
+        }
+        if self.renaming_host_id.as_ref() == Some(host_id) {
+            self.renaming_host_id = None;
+        }
+        if self.active_host_id.as_ref() == Some(host_id) {
+            self.active_host_id = self.hosts.first().map(|h| h.id.clone());
+            self.containers.clear();
+            self.images.clear();
+            self.volumes.clear();
+            self.networks.clear();
+            self.pods.clear();
+            self.stacks.clear();
+            self.top_processes.clear();
+            self.engine_events.clear();
+            self.storage_breakdown = StorageBreakdown::default();
+            if let Some(next_id) = self.active_host_id.clone() {
+                self.select_host(next_id);
+            }
+        }
+        if let Some(label) = removed_label {
+            self.status_notice = Some(format!("Removed host {label}"));
         }
     }
 
@@ -901,21 +990,39 @@ impl AppState {
     }
 
     pub fn apply_host_snapshot(&mut self, snapshot: HostSnapshot) {
+        self.host_loading = false;
+        self.loading_message = None;
         if let Some(host) = self.hosts.iter_mut().find(|h| h.id == snapshot.host_id) {
             host.status = snapshot.status.clone();
             host.runtime = snapshot.runtime;
             host.runtime_version = snapshot.runtime_version.clone();
+            if let Some(resolved_sock) = snapshot.resolved_socket_path.as_ref()
+                && let HostTransport::WslDistro { socket_path, .. } = &mut host.transport
+            {
+                *socket_path = resolved_sock.clone();
+            }
         }
+        if self.active_host_id.as_ref() == Some(&snapshot.host_id) {
+            self.apply_snapshot_fields(&snapshot);
+        }
+        self.host_snapshots
+            .insert(snapshot.host_id.clone(), snapshot);
+    }
+
+    fn apply_snapshot_fields(&mut self, snapshot: &HostSnapshot) {
         self.telemetry = snapshot.telemetry.clone();
         self.container_count = snapshot.containers.len();
         self.containers = snapshot.containers.clone();
-        self.images = snapshot.images;
-        self.volumes = snapshot.volumes;
-        self.networks = snapshot.networks;
-        self.pods = snapshot.pods;
+        self.images = snapshot.images.clone();
+        self.volumes = snapshot.volumes.clone();
+        self.networks = snapshot.networks.clone();
+        self.pods = snapshot.pods.clone();
         self.pod_count = self.pods.len();
-        self.quadlets = snapshot.quadlets;
+        self.quadlets = snapshot.quadlets.clone();
         self.linger_status = snapshot.linger_status;
+        self.storage_breakdown = snapshot.storage_breakdown.clone();
+        self.top_processes = snapshot.top_processes.clone();
+        self.engine_events = snapshot.engine_events.clone();
         self.active_diagnostic = snapshot.diagnostic.clone();
 
         let mut grouped: BTreeMap<String, (usize, usize, f64, bool)> = BTreeMap::new();
@@ -967,7 +1074,7 @@ impl AppState {
                 cpu_text: if running > 0 {
                     format!("{cpu:.1}%")
                 } else {
-                    "â€”".to_string()
+                    "—".to_string()
                 },
             })
             .collect();
@@ -992,28 +1099,52 @@ impl AppState {
         self.apply_host_snapshot(snapshot);
     }
 
-    pub fn test_ssh_host(&mut self, alias: String, hostname: String, port: u16, user: String) {
-        let profile = HostProfile::new(
+    pub fn set_ssh_auth_method(&mut self, method: SshAuthMethod) {
+        self.ssh_auth_method = method;
+        self.ssh_test_feedback = None;
+    }
+
+    pub fn toggle_ssh_remember_secret(&mut self) {
+        self.ssh_remember_secret = !self.ssh_remember_secret;
+    }
+
+    pub fn build_temp_ssh_profile(
+        alias: String,
+        hostname: String,
+        port: u16,
+        user: String,
+        auth_method: SshAuthMethod,
+        identity_file: Option<PathBuf>,
+    ) -> HostProfile {
+        let normalized_id = identity_file.map(|p| expand_tilde_path(&p.to_string_lossy()));
+        HostProfile::new(
             HostId::new(format!("ssh:{alias}")),
             alias.clone(),
             RuntimeKind::Docker,
             HostTransport::RemoteSsh {
                 alias,
-                hostname: hostname.clone(),
+                hostname,
                 port,
-                user: user.clone(),
-                identity_file: None,
+                user,
+                auth_method,
+                identity_file: normalized_id,
                 proxy_jump: None,
                 socket_path: None,
             },
-        );
-        let Some(engine) = &self.engine else {
-            self.status_notice = Some("Engine runtime unavailable".to_string());
-            return;
-        };
-        match engine.test_ssh_connection(&profile) {
+        )
+    }
+
+    pub fn apply_ssh_test_result(
+        &mut self,
+        profile: &HostProfile,
+        result: Result<u32, EngineError>,
+    ) {
+        self.ssh_testing = false;
+        match result {
             Ok(rtt_ms) => {
-                self.status_notice = Some(format!("SSH & Docker socket reachable ({rtt_ms}ms)"));
+                let msg = format!("Connected to {} ({rtt_ms}ms)", profile.label);
+                self.ssh_test_feedback = Some(Ok(msg.clone()));
+                self.status_notice = Some(msg);
             }
             Err(EngineError::HostKeyUnknown {
                 host,
@@ -1054,21 +1185,88 @@ impl AppState {
                 self.active_overlay = ActiveOverlay::HostKeyTrust;
             }
             Err(err) => {
-                let diag = diagnose_error(
-                    &profile.label,
-                    &format!("ssh://{user}@{hostname}:{port}/var/run/docker.sock"),
-                    &err.to_string(),
-                    None,
-                    Some(&user),
-                );
-                self.active_diagnostic = Some(diag);
-                self.active_overlay = ActiveOverlay::EngineError;
+                self.ssh_test_feedback = Some(Err(err.to_string()));
             }
         }
     }
 
+    pub fn test_ssh_host(&mut self, alias: String, hostname: String, port: u16, user: String) {
+        let profile =
+            Self::build_temp_ssh_profile(alias, hostname, port, user, self.ssh_auth_method, None);
+        let Some(engine) = self.engine.clone() else {
+            let msg = "Engine runtime unavailable".to_string();
+            self.ssh_test_feedback = Some(Err(msg.clone()));
+            self.status_notice = Some(msg);
+            return;
+        };
+        let res = engine.test_ssh_connection_with_creds(
+            &profile,
+            SshRuntimeCredentials {
+                method: self.ssh_auth_method,
+                passphrase: None,
+                password: None,
+            },
+        );
+        self.apply_ssh_test_result(&profile, res);
+    }
+
     pub fn add_ssh_host(&mut self, alias: String, hostname: String, port: u16, user: String) {
+        self.add_ssh_host_with_auth(
+            alias,
+            hostname,
+            port,
+            user,
+            SshAuthMethod::Auto,
+            None,
+            None,
+            None,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_ssh_host_with_auth(
+        &mut self,
+        alias: String,
+        hostname: String,
+        port: u16,
+        user: String,
+        auth_method: SshAuthMethod,
+        identity_file: Option<PathBuf>,
+        passphrase: Option<Zeroizing<String>>,
+        password: Option<Zeroizing<String>>,
+        remember_secret: bool,
+    ) {
+        let normalized_id = identity_file.and_then(|p| {
+            let trimmed = p.to_string_lossy().trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(expand_tilde_path(&trimmed))
+            }
+        });
         let id = HostId::new(format!("ssh:{alias}"));
+        if let Some(engine) = &self.engine {
+            let creds = SshRuntimeCredentials {
+                method: auth_method,
+                passphrase,
+                password,
+            };
+            if let Err(err) = engine.set_ssh_credentials(
+                &id,
+                &alias,
+                normalized_id.as_deref(),
+                creds.clone(),
+                remember_secret,
+            ) {
+                let _ =
+                    engine.set_ssh_credentials(&id, &alias, normalized_id.as_deref(), creds, false);
+                self.status_notice = Some(format!(
+                    "OS Keychain unavailable ({err}); credential kept in memory for this session only"
+                ));
+            }
+        }
+
         let mut profile = HostProfile::new(
             id.clone(),
             alias.clone(),
@@ -1078,13 +1276,17 @@ impl AppState {
                 hostname,
                 port,
                 user,
-                identity_file: None,
+                auth_method,
+                identity_file: normalized_id,
                 proxy_jump: None,
                 socket_path: None,
             },
         );
-        profile.status = HostStatus::Connected { rtt_ms: None };
+        profile.status = HostStatus::Reconnecting { attempt: 1 };
+        self.hosts.retain(|h| h.id != id);
         self.hosts.push(profile);
+        self.ssh_testing = false;
+        self.ssh_test_feedback = None;
         self.select_host(id);
     }
 
@@ -1273,31 +1475,33 @@ impl AppState {
     }
 
     pub fn open_container_inspect(&mut self, id: &ContainerId) {
-        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone())
-            && let Ok(inspect) = engine.inspect_container(&host, id)
-        {
-            let diff = engine.container_changes(&host, id).unwrap_or_default();
-            self.inspected_container = Some(inspect);
-            self.inspected_container_diff = diff;
-            self.inspected_container_tab = ContainerInspectTab::Overview;
-            return;
-        }
+        self.open_container_inspect_local(id);
+    }
+
+    pub fn open_container_inspect_local(&mut self, id: &ContainerId) {
         if let Some(summary) = self.containers.iter().find(|c| &c.id == id).cloned() {
             let mut inspect = ContainerInspect::new(summary);
             inspect.restart_policy = "unless-stopped".to_string();
             inspect.working_dir = "/app".to_string();
             self.inspected_container = Some(inspect);
-            self.inspected_container_diff = vec![
-                WritableDiffEntry {
-                    kind: WritableDiffKind::Added,
-                    path: "/tmp/podpane-health.ok".to_string(),
-                },
-                WritableDiffEntry {
-                    kind: WritableDiffKind::Modified,
-                    path: "/etc/hosts".to_string(),
-                },
-            ];
+            self.inspected_container_diff = Vec::new();
             self.inspected_container_tab = ContainerInspectTab::Overview;
+        }
+    }
+
+    pub fn apply_container_inspect_result(
+        &mut self,
+        id: &ContainerId,
+        inspect: ContainerInspect,
+        diff: Vec<WritableDiffEntry>,
+    ) {
+        if self
+            .inspected_container
+            .as_ref()
+            .is_some_and(|cur| &cur.summary.id == id)
+        {
+            self.inspected_container = Some(inspect);
+            self.inspected_container_diff = diff;
         }
     }
 
@@ -1317,34 +1521,29 @@ impl AppState {
     }
 
     pub fn open_image_inspect(&mut self, id: &ImageId) {
-        if let (Some(host), Some(engine)) = (self.active_host().cloned(), self.engine.clone())
-            && let Ok(pair) = engine.inspect_image(&host, id)
-        {
-            self.inspected_image = Some(pair);
-            self.inspected_image_tab = ImageInspectTab::Overview;
-            return;
-        }
+        self.open_image_inspect_local(id);
+    }
+
+    pub fn open_image_inspect_local(&mut self, id: &ImageId) {
         if let Some(summary) = self.images.iter().find(|i| &i.id == id).cloned() {
-            let mut inspect = ImageInspect::new(summary.clone());
-            inspect.os = "linux".to_string();
-            inspect.architecture = "amd64".to_string();
-            inspect.working_dir = "/app".to_string();
-            let layers = vec![
-                ImageLayer {
-                    digest: "sha256:base01".to_string(),
-                    instruction: "ADD rootfs.tar.xz /".to_string(),
-                    size_bytes: summary.size_bytes / 3,
-                    created_unix: summary.created_unix,
-                },
-                ImageLayer {
-                    digest: "sha256:app02".to_string(),
-                    instruction: "COPY --from=builder /app/dist /app".to_string(),
-                    size_bytes: (summary.size_bytes * 2) / 3,
-                    created_unix: summary.created_unix,
-                },
-            ];
-            self.inspected_image = Some((inspect, layers));
+            let inspect = ImageInspect::new(summary);
+            self.inspected_image = Some((inspect, Vec::new()));
             self.inspected_image_tab = ImageInspectTab::Overview;
+        }
+    }
+
+    pub fn apply_image_inspect_result(
+        &mut self,
+        id: &ImageId,
+        inspect: ImageInspect,
+        layers: Vec<ImageLayer>,
+    ) {
+        if self
+            .inspected_image
+            .as_ref()
+            .is_some_and(|(cur, _)| &cur.summary.id == id)
+        {
+            self.inspected_image = Some((inspect, layers));
         }
     }
 
@@ -1711,6 +1910,10 @@ impl AppState {
             linger_status: self.linger_status,
             telemetry: self.telemetry.clone(),
             diagnostic: self.active_diagnostic.clone(),
+            resolved_socket_path: None,
+            storage_breakdown: self.storage_breakdown.clone(),
+            top_processes: self.top_processes.clone(),
+            engine_events: self.engine_events.clone(),
         }
     }
 
@@ -1759,6 +1962,97 @@ impl AppState {
         }
     }
 
+    pub fn add_local_stack_folder(&mut self, dir: PathBuf) {
+        let folder_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-stack")
+            .to_string();
+        let mut files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let is_binary = check_stack_file_editable(&bytes) != FileEditability::Editable;
+                    let content = if is_binary {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    };
+                    files.push(StackFileItem {
+                        path: fname.to_string(),
+                        size_bytes: bytes.len(),
+                        content,
+                        is_binary,
+                        modified: false,
+                    });
+                }
+            }
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let first_file = files.first().map(|f| f.path.clone());
+        let item = StackFolderItem {
+            name: folder_name.clone(),
+            directory: dir.display().to_string(),
+            branch: None,
+            source_kind: StackSourceKind::LocalFolder,
+            files,
+            running: false,
+        };
+        self.stack_folders.retain(|s| s.name != folder_name);
+        self.stack_folders.insert(0, item);
+        self.selected_stack_folder = Some(folder_name);
+        self.selected_stack_file = first_file;
+        self.status_notice = Some(format!("Opened local stack folder {}", dir.display()));
+    }
+
+    fn execute_connected_command(
+        &mut self,
+        session_label: &str,
+        cmd: &str,
+    ) -> Result<bool, String> {
+        let Some(host) = self.active_host().cloned() else {
+            return Ok(false);
+        };
+        if !matches!(host.status, HostStatus::Connected { .. }) {
+            return Ok(false);
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Ok(false);
+        };
+        match engine.exec_host_command(&host, cmd) {
+            Ok(out) => {
+                let key = SessionKey::new(host.id, SessionKind::HostShell, "deploy");
+                self.open_session(key.clone(), session_label);
+                self.push_session_line(&key, format!("$ {cmd}"));
+                for line in out.stdout.lines() {
+                    self.push_session_line(&key, line);
+                }
+                for line in out.stderr.lines() {
+                    self.push_session_line(&key, format!("[stderr] {line}"));
+                }
+                self.drawer_expanded = true;
+                if out.exit_code == 0 {
+                    Ok(true)
+                } else {
+                    Err(format!(
+                        "Command exited with code {}: {}",
+                        out.exit_code,
+                        out.stderr.trim()
+                    ))
+                }
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     pub fn deploy_compose_stack(&mut self, action: ComposeAction) {
         let Some(stack_name) = self.selected_stack_folder.clone() else {
             self.status_notice = Some("Select a stack folder first".to_string());
@@ -1782,16 +2076,27 @@ impl AppState {
             &folder.name,
             action,
         ) {
-            Ok(cmd) => {
-                if let Some(target) = self.stack_folders.iter_mut().find(|s| s.name == stack_name) {
-                    match action {
-                        ComposeAction::Up | ComposeAction::Restart => target.running = true,
-                        ComposeAction::Down => target.running = false,
-                        _ => {}
+            Ok(cmd) => match self.execute_connected_command("Compose Deploy", &cmd) {
+                Ok(executed) => {
+                    if let Some(target) =
+                        self.stack_folders.iter_mut().find(|s| s.name == stack_name)
+                    {
+                        match action {
+                            ComposeAction::Up | ComposeAction::Restart => target.running = true,
+                            ComposeAction::Down => target.running = false,
+                            _ => {}
+                        }
                     }
+                    self.status_notice = Some(if executed {
+                        format!("Executed on host: {cmd}")
+                    } else {
+                        format!("Prepared: {cmd}")
+                    });
                 }
-                self.status_notice = Some(format!("Prepared: {cmd}"));
-            }
+                Err(err) => {
+                    self.status_notice = Some(format!("Compose failed: {err}"));
+                }
+            },
             Err(EngineError::WriteLocked { .. }) => {
                 self.active_overlay = ActiveOverlay::SafeModeUnlock;
             }
@@ -1806,6 +2111,10 @@ impl AppState {
         let guard = WriteLockGuard::new(self.write_lock);
         match build_git_clone_command(guard, &alias, repo_url, branch, target_dir) {
             Ok(cmd) => {
+                if let Err(err) = self.execute_connected_command("Git Clone", &cmd) {
+                    self.status_notice = Some(format!("Git clone failed: {err}"));
+                    return;
+                }
                 let stack_name = repo_url
                     .trim_end_matches('/')
                     .rsplit('/')
@@ -1867,9 +2176,18 @@ impl AppState {
             folder.branch.as_deref(),
             &folder.name,
         ) {
-            Ok(cmd) => {
-                self.status_notice = Some(format!("Pull & rebuild prepared: {cmd}"));
-            }
+            Ok(cmd) => match self.execute_connected_command("Git Pull & Rebuild", &cmd) {
+                Ok(executed) => {
+                    self.status_notice = Some(if executed {
+                        format!("Pull & rebuild completed: {cmd}")
+                    } else {
+                        format!("Pull & rebuild prepared: {cmd}")
+                    });
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("Pull & rebuild failed: {err}"));
+                }
+            },
             Err(EngineError::WriteLocked { .. }) => {
                 self.active_overlay = ActiveOverlay::SafeModeUnlock;
             }
@@ -2136,16 +2454,54 @@ impl AppState {
         self.status_notice = Some(format!("Removed registry {id}"));
     }
 
-    pub fn check_for_updates_manual(&mut self) {
+    pub fn apply_update_check_result(&mut self, result: Result<UpdateCheckOutcome, EngineError>) {
+        self.update_checking = false;
         let ch = match self.settings.updates.channel {
             ReleaseChannel::Stable => "Stable",
             ReleaseChannel::Beta => "Beta",
         };
         self.settings.updates.last_checked_label = Some("just now".to_string());
-        self.update_check_status =
-            format!("Up to date (v{} · {ch} channel)", podpane_core::APP_VERSION);
+        match result {
+            Ok(UpdateCheckOutcome::UpToDate { current, latest }) => {
+                self.latest_release_url = None;
+                self.update_check_status =
+                    format!("Up to date (v{current} · latest v{latest} · {ch})");
+            }
+            Ok(UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest,
+                release_url,
+            }) => {
+                self.latest_release_url = Some(release_url);
+                self.update_check_status =
+                    format!("Update available: v{latest} (installed v{current})");
+            }
+            Ok(UpdateCheckOutcome::NoPublishedRelease { current }) => {
+                self.latest_release_url = None;
+                self.update_check_status = format!(
+                    "No published GitHub release yet for ijon6k/podpane (installed v{current})"
+                );
+            }
+            Err(err) => {
+                self.update_check_status = format!("Update check failed: {err}");
+            }
+        }
         self.persist_settings();
         self.status_notice = Some(self.update_check_status.clone());
+    }
+
+    pub fn check_for_updates_manual(&mut self) {
+        if let Some(engine) = self.engine.clone() {
+            let res = engine.check_latest_release();
+            self.apply_update_check_result(res);
+        } else {
+            self.update_checking = false;
+            self.update_check_status = format!(
+                "Up to date (v{} · engine unavailable)",
+                podpane_core::APP_VERSION
+            );
+            self.status_notice = Some(self.update_check_status.clone());
+        }
     }
 
     pub fn sanitized_system_info(&self) -> String {
@@ -2196,6 +2552,7 @@ impl AppState {
                 hostname: "198.51.100.10".to_string(),
                 port: 22,
                 user: "deploy".to_string(),
+                auth_method: SshAuthMethod::Auto,
                 identity_file: None,
                 proxy_jump: None,
                 socket_path: None,

@@ -13,6 +13,7 @@ use crate::components::{
     BadgeTone, EmptyState, IconButton, PaneButton, SectionCard, StatusBadge, StatusDot, StatusTone,
 };
 use crate::icons::lucide_icon;
+use crate::shell::ContainerBulkAction;
 use crate::state::{
     ActiveOverlay, AppRoute, AppState, ConfirmActionKind, ContainerInspectTab,
     ContainerStatusFilter, ContainerViewMode,
@@ -235,12 +236,11 @@ pub fn render_containers(state: &AppState, cx: &mut Context<crate::shell::AppRoo
                                     .secondary()
                                     .compact_height()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |s, _| {
-                                            for id in &ids_start {
-                                                s.start_or_stop_container(id, true);
-                                            }
-                                        });
-                                        cx.notify();
+                                        this.trigger_containers_action(
+                                            ids_start.clone(),
+                                            ContainerBulkAction::Start,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -248,12 +248,11 @@ pub fn render_containers(state: &AppState, cx: &mut Context<crate::shell::AppRoo
                                     .secondary()
                                     .compact_height()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |s, _| {
-                                            for id in &ids_stop {
-                                                s.start_or_stop_container(id, false);
-                                            }
-                                        });
-                                        cx.notify();
+                                        this.trigger_containers_action(
+                                            ids_stop.clone(),
+                                            ContainerBulkAction::Stop,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -261,12 +260,11 @@ pub fn render_containers(state: &AppState, cx: &mut Context<crate::shell::AppRoo
                                     .secondary()
                                     .compact_height()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |s, _| {
-                                            for id in &ids_restart {
-                                                s.restart_container(id);
-                                            }
-                                        });
-                                        cx.notify();
+                                        this.trigger_containers_action(
+                                            ids_restart.clone(),
+                                            ContainerBulkAction::Restart,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -371,6 +369,7 @@ pub fn render_containers(state: &AppState, cx: &mut Context<crate::shell::AppRoo
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.update(cx, |s, _| {
                                         s.toggle_stack_collapsed(&stack_for_toggle);
@@ -485,6 +484,7 @@ fn filter_tab(
         } else {
             tokens.text_secondary
         })
+        .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state
                 .update(cx, |s, _| s.container_status_filter = filter);
@@ -534,7 +534,6 @@ fn render_container_row(
     let host_shell = host_id.clone();
     let id_logs = ctr.id.clone();
     let name_logs = ctr.name.clone();
-    let host_logs = host_id.clone();
     let id_ports = ctr.id.clone();
     let id_copy = ctr.id.clone();
     let id_remove = ctr.id.clone();
@@ -555,11 +554,10 @@ fn render_container_row(
         .flex()
         .items_center()
         .gap(px(10.0))
+        .cursor_pointer()
         .hover(|s| s.bg(tokens.bg_hover))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |s, _| s.open_container_inspect(&id_inspect));
-            cx.notify();
+            this.trigger_container_inspect(id_inspect.clone(), cx);
         }))
         .child(
             div()
@@ -567,6 +565,7 @@ fn render_container_row(
                 .test_support()
                 .w(px(20.0))
                 .h(px(20.0))
+                .cursor_pointer()
                 .rounded(px(4.0))
                 .bg(if is_selected {
                     tokens.accent_default
@@ -635,6 +634,7 @@ fn render_container_row(
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .truncate()
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.state.update(cx, |s, _| {
@@ -697,25 +697,7 @@ fn render_container_row(
                     IconButton::new(format!("ctr-lg-{}", ctr.id.as_str()), IconName::ScrollText)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            let key = SessionKey::new(
-                                host_logs.clone(),
-                                SessionKind::ContainerLogs,
-                                id_logs.as_str(),
-                            );
-                            let title = format!("Logs · {name_logs}");
-                            this.state.update(cx, |s, _| {
-                                s.open_session(key.clone(), title);
-                                if let (Some(host), Some(engine)) =
-                                    (s.active_host().cloned(), s.engine.clone())
-                                    && let Ok(lines) =
-                                        engine.fetch_container_logs(&host, &id_logs, 100)
-                                {
-                                    for line in lines {
-                                        s.push_session_line(&key, line);
-                                    }
-                                }
-                            });
-                            cx.notify();
+                            this.trigger_container_logs(id_logs.clone(), name_logs.clone(), cx);
                         })),
                 )
                 .child(
@@ -766,11 +748,10 @@ fn render_container_card(
         .flex()
         .flex_col()
         .gap(px(8.0))
+        .cursor_pointer()
         .hover(|s| s.border_color(tokens.line_strong))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |s, _| s.open_container_inspect(&id_inspect));
-            cx.notify();
+            this.trigger_container_inspect(id_inspect.clone(), cx);
         }))
         .child(
             div()
@@ -872,10 +853,12 @@ fn render_container_inspect(
                             .on_click(cx.listener({
                                 let id = cid.clone();
                                 move |this, _, _, cx| {
-                                    this.state.update(cx, |s, _| {
-                                        s.start_or_stop_container(&id, !is_running);
-                                    });
-                                    cx.notify();
+                                    let action = if is_running {
+                                        ContainerBulkAction::Stop
+                                    } else {
+                                        ContainerBulkAction::Start
+                                    };
+                                    this.trigger_containers_action(vec![id.clone()], action, cx);
                                 }
                             })),
                         )
@@ -1019,6 +1002,7 @@ fn inspect_tab_btn(
             tokens.line_hairline
         })
         .text_size(px(12.0))
+        .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state
                 .update(cx, |s, _| s.inspected_container_tab = tab);

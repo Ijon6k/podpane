@@ -24,6 +24,14 @@ pub enum RuntimeKind {
     PodmanRootless,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SshAuthMethod {
+    #[default]
+    Auto,
+    KeyFile,
+    Password,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostTransport {
     LocalUnixSocket {
@@ -41,6 +49,8 @@ pub enum HostTransport {
         hostname: String,
         port: u16,
         user: String,
+        #[serde(default)]
+        auth_method: SshAuthMethod,
         identity_file: Option<PathBuf>,
         proxy_jump: Option<String>,
         socket_path: Option<String>,

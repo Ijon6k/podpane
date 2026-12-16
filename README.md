@@ -16,7 +16,7 @@ Native GPU-accelerated desktop client for existing Docker, Podman, WSL2, and rem
 
 ## Installation
 
-Download verified release installers and portable archives from [GitHub Releases](https://github.com/podpane/podpane/releases):
+Download verified release installers and portable archives from [GitHub Releases](https://github.com/ijon6k/podpane/releases):
 
 | Platform | Artifacts | Architectures |
 | :--- | :--- | :--- |

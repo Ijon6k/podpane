@@ -3,9 +3,9 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div,
-    px,
+    App, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, RenderOnce, SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
+    Window, div, px,
 };
 
 use crate::icons::lucide_icon;
@@ -154,7 +154,8 @@ impl RenderOnce for PaneButton {
             .text_color(fg)
             .when(self.disabled, |this| this.opacity(0.45))
             .when(!self.disabled, |this| {
-                this.hover(|s| s.bg(hover_bg))
+                this.cursor_pointer()
+                    .hover(|s| s.bg(hover_bg))
                     .when_some(self.on_click, |this, cb| {
                         this.on_click(move |ev, window, cx| cb(ev, window, cx))
                     })
@@ -238,12 +239,17 @@ impl RenderOnce for IconButton {
         div()
             .id(self.id)
             .test_support()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
             .size(self.size)
             .rounded(px(5.0))
             .bg(bg)
             .flex()
             .items_center()
             .justify_center()
+            .cursor_pointer()
             .hover(|s| s.bg(tokens.bg_hover))
             .when_some(self.on_click, |this, cb| {
                 this.on_click(move |ev, window, cx| cb(ev, window, cx))

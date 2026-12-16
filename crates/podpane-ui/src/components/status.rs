@@ -193,6 +193,7 @@ impl RenderOnce for WriteLockPill {
             .text_size(px(12.0))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(fg)
+            .cursor_pointer()
             .when_some(self.on_click, |this, cb| {
                 this.on_click(move |ev, window, cx| cb(ev, window, cx))
             })

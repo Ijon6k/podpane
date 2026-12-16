@@ -15,6 +15,7 @@ podpane-core.workspace = true
 podpane-platform.workspace = true
 podpane-engine.workspace = true
 gpui-kit.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", features = ["test-support"] }

@@ -20,6 +20,10 @@ pub fn ssh_passphrase_account(host_id: &str) -> String {
     format!("ssh:{host_id}")
 }
 
+pub fn ssh_password_account(host_id: &str) -> String {
+    format!("ssh-pw:{host_id}")
+}
+
 pub fn registry_token_account(registry: &str) -> String {
     format!("registry:{registry}")
 }
