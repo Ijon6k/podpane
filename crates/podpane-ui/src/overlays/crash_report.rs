@@ -1,16 +1,14 @@
+use crate::components::{BadgeTone, IconButton, PaneButton, StatusBadge};
+use crate::icons::lucide_icon;
+use crate::state::AppState;
+use crate::theme::PodpaneThemeExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
-use podpane_platform::launcher;
 
-use crate::components::{BadgeTone, IconButton, PaneButton, StatusBadge};
-use crate::icons::lucide_icon;
-use crate::state::AppState;
-use crate::theme::PodpaneThemeExt;
-
-use super::overlay_card_shell;
+use super::{open_url_or_copy, overlay_card_shell, reveal_dir_or_copy};
 
 pub fn render_crash_report_modal(
     state: &AppState,
@@ -155,11 +153,19 @@ pub fn render_crash_report_modal(
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(dir) = &logs_dir {
-                                        let _ = launcher::reveal_directory(dir);
+                                        reveal_dir_or_copy(
+                                            dir,
+                                            "Opened local logs directory",
+                                            &this.state,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.state.update(cx, |s, _| {
+                                            s.status_notice = Some(
+                                                "Unable to determine crash log folder".to_string(),
+                                            );
+                                        });
                                     }
-                                    this.state.update(cx, |s, _| {
-                                        s.status_notice = Some("Opened local logs directory".to_string());
-                                    });
                                     cx.notify();
                                 })),
                         )
@@ -181,10 +187,13 @@ pub fn render_crash_report_modal(
                                         .primary()
                                         .icon(IconName::ExternalLink)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = launcher::open_external_url(
-                                                "https://github.com/podpane/podpane/issues/new",
-                                            );
                                             this.state.update(cx, |s, _| s.dismiss_crash_report());
+                                            open_url_or_copy(
+                                                "https://github.com/podpane/podpane/issues/new",
+                                                "Opened GitHub crash issue form",
+                                                &this.state,
+                                                cx,
+                                            );
                                             cx.notify();
                                         })),
                                 ),

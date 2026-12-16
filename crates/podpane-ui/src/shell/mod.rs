@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use podpane_core::safety::WriteLockMode;
 
-use crate::components::{PaneButton, WriteLockPill};
+use crate::components::{IconButton, PaneButton, WriteLockPill};
 use crate::features::{
     containers::render_containers, deploy::render_deploy, home::render_home, images::render_images,
     monitoring::render_monitoring, networks::render_networks, pods::render_pods,
@@ -365,6 +365,72 @@ impl Render for AppRoot {
                                                         .on_click(on_deploy_click),
                                                     ),
                                             ),
+                                    )
+                                    .when_some(
+                                        state_snapshot.status_notice.clone(),
+                                        |shell, notice| {
+                                            let lower = notice.to_ascii_lowercase();
+                                            let is_error = lower.contains("error")
+                                                || lower.contains("failed")
+                                                || lower.contains("timed out")
+                                                || lower.contains("unavailable")
+                                                || lower.contains("could not")
+                                                || lower.contains("unable");
+                                            let is_warn = lower.contains("blocked")
+                                                || lower.contains("read-only");
+                                            let (bg, border, fg) = if is_error {
+                                                (
+                                                    tokens.status_rose_soft,
+                                                    tokens.status_rose,
+                                                    tokens.status_rose,
+                                                )
+                                            } else if is_warn {
+                                                (
+                                                    tokens.status_amber_soft,
+                                                    tokens.status_amber_line,
+                                                    tokens.status_amber,
+                                                )
+                                            } else {
+                                                (
+                                                    tokens.accent_soft,
+                                                    tokens.line_strong,
+                                                    tokens.text_primary,
+                                                )
+                                            };
+                                            shell.child(
+                                                div()
+                                                    .id("status-notice-banner")
+                                                    .w_full()
+                                                    .px(px(20.0))
+                                                    .py(px(7.0))
+                                                    .bg(bg)
+                                                    .border_b_1()
+                                                    .border_color(border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(fg)
+                                                            .child(notice),
+                                                    )
+                                                    .child(
+                                                        IconButton::new(
+                                                            "dismiss-status-notice",
+                                                            IconName::X,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.state.update(cx, |s, _| {
+                                                                s.status_notice = None;
+                                                            });
+                                                            cx.notify();
+                                                        })),
+                                                    ),
+                                            )
+                                        },
                                     )
                                     .child(
                                         div()

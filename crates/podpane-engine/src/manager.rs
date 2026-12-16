@@ -64,6 +64,7 @@ pub struct EngineManager {
     pub tunnels: Mutex<TunnelRegistry>,
     pub multiplexer: Mutex<SessionMultiplexer>,
     pub lock_on_host_switch: bool,
+    pub op_timeout_secs: u64,
 }
 
 impl EngineManager {
@@ -82,6 +83,7 @@ impl EngineManager {
             tunnels: Mutex::new(TunnelRegistry::new()),
             multiplexer: Mutex::new(SessionMultiplexer::default()),
             lock_on_host_switch: true,
+            op_timeout_secs: 10,
         })
     }
 
@@ -126,8 +128,48 @@ impl EngineManager {
     pub fn probe_and_snapshot(&self, profile: &HostProfile) -> HostSnapshot {
         let lock = self.write_lock_for_host(profile);
         let profile = profile.clone();
-        self.runtime
-            .block_on(async move { self.probe_and_snapshot_async(&profile, lock).await })
+        let timeout_secs = self.op_timeout_secs.max(3);
+        self.runtime.block_on(async move {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                self.probe_and_snapshot_async(&profile, lock),
+            )
+            .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    let endpoint = endpoint_string(&profile.transport);
+                    let ssh_user = match &profile.transport {
+                        HostTransport::RemoteSsh { user, .. } => Some(user.as_str()),
+                        _ => None,
+                    };
+                    let diag = diagnose_error(
+                        &profile.label,
+                        &endpoint,
+                        &format!(
+                            "Engine connection timed out after {timeout_secs}s; check daemon socket, WSL distro, or SSH host reachability."
+                        ),
+                        None,
+                        ssh_user,
+                    );
+                    HostSnapshot {
+                        host_id: profile.id.clone(),
+                        status: HostStatus::Error(diag.clone()),
+                        runtime: profile.runtime,
+                        runtime_version: profile.runtime_version.clone(),
+                        containers: Vec::new(),
+                        images: Vec::new(),
+                        volumes: Vec::new(),
+                        networks: Vec::new(),
+                        pods: Vec::new(),
+                        quadlets: Vec::new(),
+                        linger_status: LingerStatus::Unknown,
+                        telemetry: HostTelemetry::default(),
+                        diagnostic: Some(diag),
+                    }
+                }
+            }
+        })
     }
 
     pub fn fetch_container_logs(
@@ -139,18 +181,27 @@ impl EngineManager {
         let lock = self.write_lock_for_host(profile);
         let profile = profile.clone();
         let container_id = container_id.clone();
+        let timeout_secs = self.op_timeout_secs.max(3);
         self.runtime.block_on(async move {
-            let engine = self.build_guarded_engine(&profile, lock).await?;
-            engine
-                .container_logs(
-                    &container_id,
-                    LogOptions {
-                        tail,
-                        timestamps: true,
-                        follow: false,
-                    },
-                )
-                .await
+            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async move {
+                let engine = self.build_guarded_engine(&profile, lock).await?;
+                engine
+                    .container_logs(
+                        &container_id,
+                        LogOptions {
+                            tail,
+                            timestamps: true,
+                            follow: false,
+                        },
+                    )
+                    .await
+            })
+            .await
+            .map_err(|_| {
+                EngineError::Transport(format!(
+                    "Log fetch timed out after {timeout_secs}s; check engine socket or SSH host reachability."
+                ))
+            })?
         })
     }
 
@@ -162,9 +213,18 @@ impl EngineManager {
     {
         let lock = self.write_lock_for_host(profile);
         let profile = profile.clone();
+        let timeout_secs = self.op_timeout_secs.max(3);
         self.runtime.block_on(async move {
-            let engine = self.build_guarded_engine(&profile, lock).await?;
-            op(engine).await
+            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async move {
+                let engine = self.build_guarded_engine(&profile, lock).await?;
+                op(engine).await
+            })
+            .await
+            .map_err(|_| {
+                EngineError::Transport(format!(
+                    "Engine operation timed out after {timeout_secs}s; check daemon socket, WSL distro, or SSH host reachability."
+                ))
+            })?
         })
     }
 

@@ -981,3 +981,31 @@ fn phase6_zip_security_file_policy_prune_and_topology() {
     assert!(connected.contains("net:web_net"));
     assert!(connected.contains("vol:db_data"));
 }
+
+#[test]
+fn engine_manager_missing_socket_and_timeout_diagnostic() {
+    let manager = podpane_engine::EngineManager::new().unwrap();
+    assert!(manager.op_timeout_secs >= 3);
+
+    let missing_host = podpane_core::model::HostProfile::new(
+        HostId::new("missing-local"),
+        "Missing Socket",
+        RuntimeKind::Docker,
+        podpane_core::model::HostTransport::LocalUnixSocket {
+            path: std::path::PathBuf::from("/nonexistent/podpane-missing-docker.sock"),
+        },
+    );
+    let snap = manager.probe_and_snapshot(&missing_host);
+    assert!(matches!(snap.status, HostStatus::Error(_)));
+    assert!(snap.diagnostic.is_some());
+
+    let timeout_diag = diagnose_error(
+        "prod-ssh",
+        "ssh://deploy@198.51.100.10:22",
+        "Engine connection timed out after 10s; check daemon socket, WSL distro, or SSH host reachability.",
+        None,
+        Some("deploy"),
+    );
+    assert!(!timeout_diag.title.is_empty());
+    assert!(!timeout_diag.raw_message.is_empty());
+}
