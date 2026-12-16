@@ -3,7 +3,7 @@ pub mod sidebar;
 pub mod title_bar;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -34,7 +34,10 @@ use crate::features::{
     settings::render_settings, topology::render_topology, volumes::render_volumes,
 };
 use crate::overlays::{OverlayInputs, render_active_overlay};
-use crate::state::{ActiveOverlay, AppRoute, AppState, SettingsTab, StackSourceKind};
+use crate::state::{
+    ActiveOverlay, ActivityTab, AppRoute, AppState, BackgroundTask, ConfirmActionKind,
+    NotificationSeverity, SettingsTab, StackSourceKind, strip_ansi_codes,
+};
 use crate::theme::{PodpaneThemeExt, cycle_theme};
 use crate::{
     CloseOverlay, OpenCommandPalette, OpenSettings, ToggleDrawer, ToggleSidebar, ToggleTheme,
@@ -77,6 +80,7 @@ pub struct AppRoot {
     pub new_stack_parent_input: Entity<InputState>,
     pub compose_new_file_input: Entity<InputState>,
     pub stack_editor_textarea: Entity<TextareaState>,
+    pub terminal_cmd_input: Entity<InputState>,
 }
 
 impl std::fmt::Debug for AppRoot {
@@ -157,6 +161,19 @@ impl AppRoot {
         let compose_new_file_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(".env or nginx.conf"));
         let stack_editor_textarea = cx.new(|cx| TextareaState::new(window, cx).rows(18));
+        let terminal_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type a shell command and press Enter...")
+        });
+        cx.subscribe_in(
+            &terminal_cmd_input,
+            window,
+            |this, _input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.trigger_terminal_submit(window, cx);
+                }
+            },
+        )
+        .detach();
 
         Self {
             state,
@@ -195,6 +212,7 @@ impl AppRoot {
             new_stack_parent_input,
             compose_new_file_input,
             stack_editor_textarea,
+            terminal_cmd_input,
         }
     }
 
@@ -426,7 +444,11 @@ impl AppRoot {
                     }
                     Err(err) => {
                         app_root.state.update(cx, |s, _| {
-                            s.status_notice = Some(err.to_string());
+                            s.push_notification(
+                                NotificationSeverity::Error,
+                                "Container action failed",
+                                err.to_string(),
+                            );
                         });
                     }
                 }
@@ -1234,31 +1256,62 @@ impl AppRoot {
         let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
             return;
         };
+        let task_id = format!("compose-{stack_name}");
         self.state.update(cx, |s, _| {
             s.compose_busy_message = Some(format!("Running {cmd}..."));
+            s.tasks.retain(|t| t.id != task_id);
+            s.tasks.push(BackgroundTask {
+                id: task_id.clone(),
+                title: format!("Compose · {stack_name}"),
+                detail: cmd.clone(),
+                progress: 0.45,
+            });
+            if let Some(host_ref) = s.active_host().cloned() {
+                let key = SessionKey::new(host_ref.id, SessionKind::HostShell, "deploy");
+                s.open_session(key.clone(), "Compose Deploy");
+                s.push_session_line(&key, format!("$ {cmd}"));
+                s.push_session_line(
+                    &key,
+                    "# running compose command (image pulls may take up to 5 minutes)...",
+                );
+            }
         });
         cx.notify();
 
         let cmd_for_task = cmd.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { engine.exec_host_command(&host, &cmd_for_task) });
+            .spawn(async move { engine.exec_host_command_with_timeout(&host, &cmd_for_task, 300) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app_root, cx| {
                 app_root.state.update(cx, |s, _| {
                     s.compose_busy_message = None;
+                    s.tasks.retain(|t| t.id != task_id);
                     if let Some(host_ref) = s.active_host().cloned() {
                         let key = SessionKey::new(host_ref.id, SessionKind::HostShell, "deploy");
                         s.open_session(key.clone(), "Compose Deploy");
-                        s.push_session_line(&key, format!("$ {cmd}"));
                         match &res {
                             Ok(out) => {
                                 for line in out.stdout.lines() {
-                                    s.push_session_line(&key, line);
+                                    let clean = strip_ansi_codes(line);
+                                    if !clean.is_empty() {
+                                        s.push_session_line(&key, clean);
+                                    }
                                 }
                                 for line in out.stderr.lines() {
-                                    s.push_session_line(&key, format!("[stderr] {line}"));
+                                    let clean = strip_ansi_codes(line);
+                                    if !clean.is_empty() {
+                                        s.push_session_line(&key, format!("[stderr] {clean}"));
+                                    }
+                                }
+                                if out.exit_code != 0
+                                    && out.stderr.contains("found unknown escape character")
+                                {
+                                    s.push_session_line(
+                                        &key,
+                                        "# hint: In YAML double-quoted strings, write \"${VAR}\" instead of \"\\${VAR}\".",
+                                    );
                                 }
                             }
                             Err(err) => {
@@ -1279,17 +1332,31 @@ impl AppRoot {
                                     _ => {}
                                 }
                             }
-                            s.status_notice = Some(format!("Completed: {cmd}"));
+                            s.push_notification(
+                                NotificationSeverity::Info,
+                                format!("Compose completed ({stack_name})"),
+                                cmd.clone(),
+                            );
                         }
                         Ok(out) => {
-                            s.status_notice = Some(format!(
-                                "Compose exited with code {}: {}",
-                                out.exit_code,
-                                out.stderr.trim()
-                            ));
+                            let clean_err = strip_ansi_codes(out.stderr.trim());
+                            let summary = clean_err
+                                .lines()
+                                .last()
+                                .unwrap_or(&clean_err)
+                                .to_string();
+                            s.push_notification(
+                                NotificationSeverity::Error,
+                                format!("Compose failed (exit {})", out.exit_code),
+                                summary,
+                            );
                         }
                         Err(err) => {
-                            s.status_notice = Some(format!("Compose error: {err}"));
+                            s.push_notification(
+                                NotificationSeverity::Error,
+                                "Compose error",
+                                err.to_string(),
+                            );
                         }
                     }
                 });
@@ -1375,12 +1442,12 @@ impl AppRoot {
         cx.notify();
 
         let task = cx.background_executor().spawn(async move {
-            let out = engine.exec_host_command(&host, &cmd)?;
+            let out = engine.exec_host_command_with_timeout(&host, &cmd, 300)?;
             if out.exit_code != 0 {
                 return Err(EngineError::Transport(format!(
                     "git clone exited with code {}: {}",
                     out.exit_code,
-                    out.stderr.trim()
+                    strip_ansi_codes(out.stderr.trim())
                 )));
             }
             engine.load_host_stack_workspace(&host, &final_target)
@@ -1392,14 +1459,22 @@ impl AppRoot {
                     Ok(ws) => {
                         app_root.state.update(cx, |s, _| {
                             s.apply_host_stack_workspace(ws, source_kind);
-                            s.status_notice = Some(format!("Cloned stack cleanly ({final_url})"));
+                            s.push_notification(
+                                NotificationSeverity::Info,
+                                "Git repository cloned",
+                                final_url.clone(),
+                            );
                         });
                         app_root.sync_stack_editor_from_state(window, cx);
                     }
                     Err(err) => {
                         app_root.state.update(cx, |s, _| {
                             s.compose_busy_message = None;
-                            s.status_notice = Some(format!("Git clone failed: {err}"));
+                            s.push_notification(
+                                NotificationSeverity::Error,
+                                "Git clone failed",
+                                err.to_string(),
+                            );
                         });
                     }
                 }
@@ -1463,12 +1538,12 @@ impl AppRoot {
 
         let dir_for_reload = dir;
         let task = cx.background_executor().spawn(async move {
-            let out = engine.exec_host_command(&host, &cmd)?;
+            let out = engine.exec_host_command_with_timeout(&host, &cmd, 300)?;
             if out.exit_code != 0 {
                 return Err(EngineError::Transport(format!(
                     "Pull & rebuild exited with code {}: {}",
                     out.exit_code,
-                    out.stderr.trim()
+                    strip_ansi_codes(out.stderr.trim())
                 )));
             }
             engine.load_host_stack_workspace(&host, &dir_for_reload)
@@ -1480,8 +1555,11 @@ impl AppRoot {
                     Ok(ws) => {
                         app_root.state.update(cx, |s, _| {
                             s.apply_host_stack_workspace(ws, StackSourceKind::GitRepo);
-                            s.status_notice =
-                                Some(format!("Git Pull & Rebuild completed on {stack_name}"));
+                            s.push_notification(
+                                NotificationSeverity::Info,
+                                "Git Pull & Rebuild completed",
+                                stack_name.clone(),
+                            );
                         });
                         app_root.sync_stack_editor_from_state(window, cx);
                         app_root.trigger_host_refresh(cx);
@@ -1489,7 +1567,11 @@ impl AppRoot {
                     Err(err) => {
                         app_root.state.update(cx, |s, _| {
                             s.compose_busy_message = None;
-                            s.status_notice = Some(format!("Pull & rebuild failed: {err}"));
+                            s.push_notification(
+                                NotificationSeverity::Error,
+                                "Git Pull & Rebuild failed",
+                                err.to_string(),
+                            );
                         });
                     }
                 }
@@ -1596,6 +1678,378 @@ impl AppRoot {
         })
         .detach();
     }
+
+    pub fn trigger_confirmed_action(&mut self, cx: &mut Context<Self>) {
+        let (action_opt, host_opt, engine_opt, remove_dependents) =
+            self.state.update(cx, |s, _| {
+                let act = s.pending_confirm.take();
+                if act.is_none() {
+                    s.active_overlay = ActiveOverlay::None;
+                }
+                (
+                    act,
+                    s.active_host().cloned(),
+                    s.engine.clone(),
+                    s.remove_dependents_checked,
+                )
+            });
+        let Some(action) = action_opt else {
+            cx.notify();
+            return;
+        };
+        let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
+            self.state.update(cx, |s, _| s.close_overlay());
+            cx.notify();
+            return;
+        };
+
+        self.state.update(cx, |s, _| {
+            s.close_overlay();
+        });
+        cx.notify();
+
+        let action_for_retry = action.clone();
+        let task = cx.background_executor().spawn(async move {
+            let res: Result<(), EngineError> = match &action {
+                ConfirmActionKind::RemoveContainer { id, .. } => {
+                    engine.remove_container(&host, id, true, remove_dependents)
+                }
+                ConfirmActionKind::BulkRemoveContainers { ids } => ids
+                    .iter()
+                    .try_for_each(|id| engine.remove_container(&host, id, true, remove_dependents)),
+                ConfirmActionKind::RemoveImage { id, .. } => engine.remove_image(&host, id, false),
+                ConfirmActionKind::RemoveVolume { name } => {
+                    engine.remove_volume(&host, name, false)
+                }
+                ConfirmActionKind::RemoveNetwork { id, .. } => engine.remove_network(&host, id),
+                ConfirmActionKind::RemovePod { id, .. } => engine.remove_pod(&host, id, true),
+            };
+            res
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                match res {
+                    Ok(()) => {
+                        app_root.state.update(cx, |s, _| {
+                            s.selected_containers.clear();
+                            s.push_notification(
+                                NotificationSeverity::Info,
+                                "Resource removed",
+                                "Action completed cleanly.",
+                            );
+                        });
+                        app_root.trigger_host_refresh(cx);
+                    }
+                    Err(EngineError::WriteLocked { .. }) => {
+                        app_root.state.update(cx, |s, _| {
+                            s.pending_confirm = Some(action_for_retry);
+                            s.active_overlay = ActiveOverlay::SafeModeUnlock;
+                        });
+                    }
+                    Err(err) => {
+                        app_root.state.update(cx, |s, _| {
+                            s.push_notification(
+                                NotificationSeverity::Error,
+                                "Remove failed",
+                                err.to_string(),
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_open_container_shell(
+        &mut self,
+        id: ContainerId,
+        name: String,
+        is_running: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        let Some(host) = host_opt else {
+            return;
+        };
+        let key = SessionKey::new(host.id.clone(), SessionKind::ContainerShell, id.as_str());
+        let slug = key.slug();
+        let title = format!("{name} (sh)");
+        self.state.update(cx, |s, _| {
+            s.open_session(key.clone(), title);
+            s.session_cwds.entry(slug.clone()).or_insert_with(|| "/".to_string());
+            if !is_running {
+                s.push_session_line(
+                    &key,
+                    format!("# container '{name}' is not running. Start the container first to execute commands."),
+                );
+                s.push_notification(
+                    NotificationSeverity::Warning,
+                    format!("Container {name} is stopped"),
+                    "Start the container before attaching an interactive shell.",
+                );
+            } else if s.sessions.iter().find(|x| x.id == slug).is_some_and(|x| x.lines.is_empty()) {
+                s.push_session_line(&key, format!("# connected to container {name} (type command below, Enter to run)"));
+            }
+        });
+        if is_running {
+            self.terminal_cmd_input.update(cx, |i, cx| {
+                i.focus(window, cx);
+            });
+        }
+        cx.notify();
+
+        if !is_running {
+            return;
+        }
+        let Some(engine) = engine_opt else {
+            return;
+        };
+        let should_probe = self
+            .state
+            .read(cx)
+            .sessions
+            .iter()
+            .find(|s| s.id == slug)
+            .is_some_and(|s| s.lines.len() <= 1);
+        if !should_probe {
+            return;
+        }
+        let cid = id.as_str().to_string();
+        let key_probe = key;
+        let task = cx
+            .background_executor()
+            .spawn(async move { engine.exec_container_command(&host, &cid, None, "id && pwd") });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                app_root.state.update(cx, |s, _| match res {
+                    Ok((out, next_cwd)) => {
+                        if let Some(cwd) = next_cwd {
+                            s.session_cwds.insert(key_probe.slug(), cwd);
+                        }
+                        for line in out.stdout.lines() {
+                            let clean = strip_ansi_codes(line);
+                            if !clean.is_empty() {
+                                s.push_session_line(&key_probe, clean);
+                            }
+                        }
+                        for line in out.stderr.lines() {
+                            let clean = strip_ansi_codes(line);
+                            if !clean.is_empty() {
+                                s.push_session_line(&key_probe, format!("[stderr] {clean}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        s.push_session_line(&key_probe, format!("[error] {err}"));
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_open_host_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        let Some(host) = host_opt else {
+            return;
+        };
+        let key = SessionKey::new(host.id.clone(), SessionKind::HostShell, "host-shell");
+        let slug = key.slug();
+        let host_label = host.label.clone();
+        self.state.update(cx, |s, _| {
+            s.open_session(key.clone(), format!("Host · {host_label}"));
+            s.session_cwds
+                .entry(slug.clone())
+                .or_insert_with(|| "~".to_string());
+            if s.sessions
+                .iter()
+                .find(|x| x.id == slug)
+                .is_some_and(|x| x.lines.is_empty())
+            {
+                s.push_session_line(
+                    &key,
+                    format!("# host shell on {host_label} (type command below and press Enter)"),
+                );
+            }
+        });
+        self.terminal_cmd_input.update(cx, |i, cx| {
+            i.focus(window, cx);
+        });
+        cx.notify();
+
+        let should_probe = self
+            .state
+            .read(cx)
+            .sessions
+            .iter()
+            .find(|s| s.id == slug)
+            .is_some_and(|s| s.lines.len() <= 1);
+        let Some(engine) = engine_opt.filter(|_| should_probe) else {
+            return;
+        };
+        let key_probe = key;
+        let task = cx.background_executor().spawn(async move {
+            engine.exec_host_shell_command(&host, None, "whoami && uname -sr && pwd")
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                app_root.state.update(cx, |s, _| match res {
+                    Ok((out, next_cwd)) => {
+                        if let Some(cwd) = next_cwd {
+                            s.session_cwds.insert(key_probe.slug(), cwd);
+                        }
+                        for line in out.stdout.lines() {
+                            let clean = strip_ansi_codes(line);
+                            if !clean.is_empty() {
+                                s.push_session_line(&key_probe, clean);
+                            }
+                        }
+                        for line in out.stderr.lines() {
+                            let clean = strip_ansi_codes(line);
+                            if !clean.is_empty() {
+                                s.push_session_line(&key_probe, format!("[stderr] {clean}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        s.push_session_line(&key_probe, format!("[error] {err}"));
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_terminal_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = self.terminal_cmd_input.read(cx).value().trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        self.terminal_cmd_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+
+        let (host_opt, engine_opt, session_opt) = {
+            let s = self.state.read(cx);
+            let active = s
+                .active_session_id
+                .as_deref()
+                .and_then(|id| s.sessions.iter().find(|x| x.id == id))
+                .or_else(|| s.sessions.first())
+                .cloned();
+            (s.active_host().cloned(), s.engine.clone(), active)
+        };
+        let (Some(host), Some(engine), Some(session)) = (host_opt, engine_opt, session_opt) else {
+            return;
+        };
+        if cmd == "clear" || cmd == "cls" {
+            self.state.update(cx, |s, _| {
+                s.clear_session_lines(&session.id);
+            });
+            cx.notify();
+            return;
+        }
+
+        let kind = match session.kind {
+            crate::state::DrawerSessionKind::Terminal => SessionKind::ContainerShell,
+            crate::state::DrawerSessionKind::HostShell => SessionKind::HostShell,
+            _ => return,
+        };
+        let key = SessionKey::new(host.id.clone(), kind, session.target_id.clone());
+        let slug = session.id.clone();
+        let cwd = session.cwd.clone();
+
+        self.state.update(cx, |s, _| {
+            s.push_session_line(&key, format!("$ {cmd}"));
+            s.terminal_busy_sessions.insert(slug.clone());
+        });
+        cx.notify();
+
+        let is_container = kind == SessionKind::ContainerShell;
+        let target_id = session.target_id;
+        let task = cx.background_executor().spawn(async move {
+            if is_container {
+                engine.exec_container_command(&host, &target_id, Some(&cwd), &cmd)
+            } else {
+                engine.exec_host_shell_command(&host, Some(&cwd), &cmd)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app_root, cx| {
+                app_root.state.update(cx, |s, _| {
+                    s.terminal_busy_sessions.remove(&slug);
+                    match res {
+                        Ok((out, next_cwd)) => {
+                            if let Some(pwd) = next_cwd {
+                                s.session_cwds.insert(slug.clone(), pwd);
+                            }
+                            for line in out.stdout.lines() {
+                                s.push_session_line(&key, strip_ansi_codes(line));
+                            }
+                            for line in out.stderr.lines() {
+                                let clean = strip_ansi_codes(line);
+                                if !clean.is_empty() {
+                                    s.push_session_line(&key, format!("[stderr] {clean}"));
+                                }
+                            }
+                            if out.exit_code != 0 {
+                                s.push_session_line(
+                                    &key,
+                                    format!("# exited with code {}", out.exit_code),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            s.push_session_line(&key, format!("[error] {err}"));
+                        }
+                    }
+                    s.sync_sessions_from_multiplexer();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_open_external_terminal(
+        &mut self,
+        container_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (host_opt, engine_opt) = {
+            let s = self.state.read(cx);
+            (s.active_host().cloned(), s.engine.clone())
+        };
+        let (Some(host), Some(engine)) = (host_opt, engine_opt) else {
+            return;
+        };
+        if let Err(err) = engine.open_external_terminal(&host, container_id.as_deref()) {
+            self.state.update(cx, |s, _| {
+                s.push_notification(
+                    NotificationSeverity::Error,
+                    "External terminal failed",
+                    err.to_string(),
+                );
+            });
+            cx.notify();
+        }
+    }
 }
 
 impl Focusable for AppRoot {
@@ -1668,8 +2122,13 @@ impl Render for AppRoot {
         let is_topology = state_snapshot.active_route == AppRoute::Topology;
         let title_bar = title_bar::render_window_title_bar(&state_snapshot, cx).into_any_element();
         let sidebar = sidebar::render_sidebar(&state_snapshot, cx).into_any_element();
-        let drawer = inspector_drawer::render_inspector_drawer(&state_snapshot, _window, cx)
-            .into_any_element();
+        let drawer = inspector_drawer::render_inspector_drawer(
+            &state_snapshot,
+            &self.terminal_cmd_input,
+            _window,
+            cx,
+        )
+        .into_any_element();
         let overlay = render_active_overlay(&state_snapshot, &overlay_inputs, cx);
 
         let on_toggle_sidebar = cx.listener(|this, _: &ToggleSidebar, _, cx| {
@@ -1893,24 +2352,51 @@ impl Render for AppRoot {
                                                 )
                                             };
                                             shell.child(
+                                        div()
+                                            .id("status-notice-banner")
+                                            .w_full()
+                                            .px(px(20.0))
+                                            .py(px(7.0))
+                                            .bg(bg)
+                                            .border_b_1()
+                                            .border_color(border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .flex_shrink_0()
+                                            .child(
                                                 div()
-                                                    .id("status-notice-banner")
-                                                    .w_full()
-                                                    .px(px(20.0))
-                                                    .py(px(7.0))
-                                                    .bg(bg)
-                                                    .border_b_1()
-                                                    .border_color(border)
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(12.0))
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(notice),
+                                            )
+                                            .child(
+                                                div()
                                                     .flex()
                                                     .items_center()
-                                                    .justify_between()
-                                                    .gap(px(10.0))
+                                                    .gap(px(6.0))
                                                     .flex_shrink_0()
                                                     .child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .text_color(fg)
-                                                            .child(notice),
+                                                        PaneButton::new(
+                                                            "notice-view-history",
+                                                            "View History",
+                                                        )
+                                                        .ghost()
+                                                        .compact_height()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.state.update(cx, |s, _| {
+                                                                s.activity_tab =
+                                                                    ActivityTab::Notifications;
+                                                                s.mark_all_notifications_read();
+                                                                s.active_overlay =
+                                                                    ActiveOverlay::Activity;
+                                                            });
+                                                            cx.notify();
+                                                        })),
                                                     )
                                                     .child(
                                                         IconButton::new(
@@ -1924,7 +2410,8 @@ impl Render for AppRoot {
                                                             cx.notify();
                                                         })),
                                                     ),
-                                            )
+                                            ),
+                                    )
                                         },
                                     )
                                     .child(

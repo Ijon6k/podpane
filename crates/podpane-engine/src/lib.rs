@@ -38,8 +38,14 @@ pub use host_fs::{
     parse_proc_stat_cpu_line, posix_join, posix_parent_path, validate_host_dir_path,
     validate_stack_file_name, write_local_stack_file,
 };
-pub use http_engine::{HttpEngineClient, demux_docker_logs, parse_event_line};
-pub use manager::{EngineBackend, EngineManager, HostKeyPromptInfo, HostSnapshot};
+pub use http_engine::{
+    HttpEngineClient, demux_docker_logs, extract_engine_error_message, parse_event_line,
+};
+pub use manager::{
+    DockerCliStat, EngineBackend, EngineManager, HostKeyPromptInfo, HostSnapshot,
+    build_container_exec_shell_cmd, build_host_shell_cmd, parse_docker_stats_tsv,
+    parse_human_size_bytes,
+};
 pub use podman::{
     CreatePodSpec, PodAction, PodmanEngine, SystemdAction, build_journalctl_command,
     build_save_quadlet_path, build_systemctl_command,

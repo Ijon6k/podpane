@@ -1,7 +1,8 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, div, px,
 };
 
 use crate::components::{IconButton, PaneButton};
@@ -20,6 +21,10 @@ pub fn render_confirm_action_modal(
         return div().into_any_element();
     };
 
+    let is_container_remove = matches!(
+        action,
+        ConfirmActionKind::RemoveContainer { .. } | ConfirmActionKind::BulkRemoveContainers { .. }
+    );
     let (title, detail) = match action {
         ConfirmActionKind::RemoveContainer { name, .. } => (
             format!("Remove \"{name}\"?"),
@@ -102,9 +107,73 @@ pub fn render_confirm_action_modal(
                     div()
                         .px(px(18.0))
                         .py(px(16.0))
-                        .text_size(px(13.0))
-                        .text_color(tokens.text_secondary)
-                        .child(detail),
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(tokens.text_secondary)
+                                .child(detail),
+                        )
+                        .when(is_container_remove, |col| {
+                            let checked = state.remove_dependents_checked;
+                            col.child(
+                                div()
+                                    .id("confirm-dependents-toggle")
+                                    .test_support()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(tokens.radius_control)
+                                    .bg(tokens.bg_inset)
+                                    .border_1()
+                                    .border_color(tokens.line_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, _| {
+                                            s.remove_dependents_checked =
+                                                !s.remove_dependents_checked;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(4.0))
+                                            .bg(if checked {
+                                                tokens.accent_default
+                                            } else {
+                                                tokens.bg_control
+                                            })
+                                            .border_1()
+                                            .border_color(if checked {
+                                                tokens.accent_default
+                                            } else {
+                                                tokens.line_strong
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(checked, |b| {
+                                                b.child(lucide_icon(
+                                                    IconName::Check,
+                                                    px(10.0),
+                                                    tokens.text_on_accent,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(tokens.text_secondary)
+                                            .child("Also remove dependent containers (Podman)"),
+                                    ),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -132,8 +201,7 @@ pub fn render_confirm_action_modal(
                                 .primary()
                                 .icon(IconName::Trash)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, _| s.execute_confirmed_action());
-                                    cx.notify();
+                                    this.trigger_confirmed_action(cx);
                                 })),
                         ),
                 ),

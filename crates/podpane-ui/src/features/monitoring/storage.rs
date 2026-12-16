@@ -22,6 +22,22 @@ pub fn render_storage_prune(
         .map(|c| c.size_bytes)
         .sum();
     let is_percent = state.storage_scale == StorageScale::Percent;
+    let host_total = state.storage_breakdown.host_total_bytes;
+    let denominator = if is_percent && host_total > 0 {
+        host_total.max(total_used)
+    } else {
+        total_used
+    };
+    let engine_label = if total_used > 0 {
+        format!("Engine Only ({})", format_bytes(total_used))
+    } else {
+        "Engine Only".to_string()
+    };
+    let host_label = if host_total > 0 {
+        format!("Relative to Host ({})", format_bytes(host_total))
+    } else {
+        "Relative to Host".to_string()
+    };
 
     div()
         .w_full()
@@ -37,14 +53,14 @@ pub fn render_storage_prune(
                         .gap(px(6.0))
                         .child(scale_pill(
                             "storage-scale-abs",
-                            "Absolute",
+                            &engine_label,
                             !is_percent,
                             StorageScale::Absolute,
                             cx,
                         ))
                         .child(scale_pill(
                             "storage-scale-pct",
-                            "Percent",
+                            &host_label,
                             is_percent,
                             StorageScale::Percent,
                             cx,
@@ -105,6 +121,86 @@ pub fn render_storage_prune(
                             cx,
                         )),
                 )
+                .when(denominator > 0 && !state.storage_breakdown.categories.is_empty(), |card| {
+                    let tokens_ref = &tokens;
+                    let segments: Vec<(String, u64, gpui_kit::Hsla)> = state
+                        .storage_breakdown
+                        .categories
+                        .iter()
+                        .filter(|c| c.size_bytes > 0)
+                        .map(|cat| {
+                            let color = match cat.label.as_str() {
+                                "Images" => tokens_ref.accent_default,
+                                "Volumes" => tokens_ref.status_green,
+                                "Build Cache" => tokens_ref.status_amber,
+                                _ => tokens_ref.chart_neutral,
+                            };
+                            (cat.label.clone(), cat.size_bytes, color)
+                        })
+                        .collect();
+                    let remainder = if is_percent && host_total > total_used {
+                        host_total.saturating_sub(total_used)
+                    } else {
+                        0
+                    };
+                    card.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(tokens.radius_control)
+                            .bg(tokens.bg_inset)
+                            .border_1()
+                            .border_color(tokens.line_hairline)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .h(px(12.0))
+                                    .w_full()
+                                    .rounded(tokens.radius_bar)
+                                    .bg(tokens.chart_track)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .children(segments.iter().map(|(_, size, color)| {
+                                        let ratio = (*size as f64 / denominator as f64).clamp(0.01, 1.0) as f32;
+                                        div()
+                                            .h_full()
+                                            .w(gpui_kit::relative(ratio))
+                                            .bg(*color)
+                                    }))
+                                    .when(remainder > 0, |bar| {
+                                        let ratio = (remainder as f64 / denominator as f64).clamp(0.01, 1.0) as f32;
+                                        bar.child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui_kit::relative(ratio))
+                                                .bg(tokens.chart_track),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(12.0))
+                                    .children(segments.into_iter().map(|(label, size, color)| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(tokens.text_secondary)
+                                                    .child(format!("{label}: {}", format_bytes(size))),
+                                            )
+                                    })),
+                            ),
+                    )
+                })
                 .when(state.storage_breakdown.host_total_bytes > 0, |card| {
                     let host_total = state.storage_breakdown.host_total_bytes;
                     let host_free = state.storage_breakdown.host_free_bytes;
@@ -236,7 +332,7 @@ pub fn render_storage_prune(
 
 fn scale_pill(
     id: &'static str,
-    label: &'static str,
+    label: &str,
     active: bool,
     scale: StorageScale,
     cx: &mut Context<crate::shell::AppRoot>,
@@ -272,7 +368,7 @@ fn scale_pill(
             this.state.update(cx, |s, _| s.storage_scale = scale);
             cx.notify();
         }))
-        .child(label)
+        .child(label.to_string())
 }
 
 fn filter_toggle(

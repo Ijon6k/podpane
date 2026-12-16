@@ -89,6 +89,7 @@ pub trait ContainerEngine: Send + Sync + std::fmt::Debug {
         id: &ContainerId,
         force: bool,
         volumes: bool,
+        depend: bool,
     ) -> Result<(), EngineError>;
     async fn container_logs(
         &self,
@@ -257,9 +258,12 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
         id: &ContainerId,
         force: bool,
         volumes: bool,
+        depend: bool,
     ) -> Result<(), EngineError> {
         self.authorize(EngineOperation::ContainerRemove)?;
-        self.inner.remove_container(id, force, volumes).await
+        self.inner
+            .remove_container(id, force, volumes, depend)
+            .await
     }
 
     async fn container_logs(

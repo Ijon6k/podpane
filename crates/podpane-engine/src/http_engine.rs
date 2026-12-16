@@ -137,14 +137,10 @@ impl<C: StreamConnector> HttpEngineClient<C> {
                     }
 
                     if !status.is_success() {
-                        let msg = String::from_utf8_lossy(&collected).trim().to_string();
+                        let msg = extract_engine_error_message(&collected, status);
                         return Err(EngineError::Http {
                             status: status.as_u16(),
-                            message: if msg.is_empty() {
-                                status.to_string()
-                            } else {
-                                msg
-                            },
+                            message: msg,
                         });
                     }
 
@@ -176,6 +172,17 @@ impl<C: StreamConnector> HttpEngineClient<C> {
     pub(crate) async fn post_json_empty(&self, path: &str) -> Result<(), EngineError> {
         let _ = self.send_request(Method::POST, path, None).await?;
         Ok(())
+    }
+
+    pub(crate) async fn post_json_empty_allow_not_modified(
+        &self,
+        path: &str,
+    ) -> Result<(), EngineError> {
+        match self.send_request(Method::POST, path, None).await {
+            Ok(_) => Ok(()),
+            Err(EngineError::Http { status: 304, .. }) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn post_json_body(
@@ -262,7 +269,7 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
 
     async fn start_container(&self, id: &ContainerId) -> Result<(), EngineError> {
         let path = format!("/containers/{}/start", url_encode_segment(id.as_str()));
-        self.post_json_empty(&path).await
+        self.post_json_empty_allow_not_modified(&path).await
     }
 
     async fn stop_container(
@@ -274,7 +281,7 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         if let Some(secs) = timeout_secs {
             path.push_str(&format!("?t={secs}"));
         }
-        self.post_json_empty(&path).await
+        self.post_json_empty_allow_not_modified(&path).await
     }
 
     async fn kill_container(&self, id: &ContainerId) -> Result<(), EngineError> {
@@ -292,13 +299,28 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         id: &ContainerId,
         force: bool,
         volumes: bool,
+        depend: bool,
     ) -> Result<(), EngineError> {
-        let path = format!(
-            "/containers/{}?force={}&v={}",
-            url_encode_segment(id.as_str()),
-            force,
-            volumes
-        );
+        let encoded = url_encode_segment(id.as_str());
+        if depend
+            && matches!(
+                self.runtime_hint,
+                RuntimeKind::PodmanRootless | RuntimeKind::PodmanRootful
+            )
+        {
+            let libpod_path = format!(
+                "/v4.0.0/libpod/containers/{encoded}?force={force}&v={volumes}&depend=true"
+            );
+            match self.send_request(Method::DELETE, &libpod_path, None).await {
+                Ok(_) => return Ok(()),
+                Err(EngineError::Http { status: 404, .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let mut path = format!("/containers/{encoded}?force={force}&v={volumes}");
+        if depend {
+            path.push_str("&depend=true");
+        }
         let _ = self.send_request(Method::DELETE, &path, None).await?;
         Ok(())
     }
@@ -1460,6 +1482,32 @@ pub(crate) fn url_encode_segment(segment: &str) -> String {
         }
     }
     out
+}
+
+pub fn extract_engine_error_message(body: &[u8], status: StatusCode) -> String {
+    let raw = String::from_utf8_lossy(body).trim().to_string();
+    if raw.is_empty() {
+        return status.to_string();
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cause = json
+            .get("cause")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = msg {
+            return m.to_string();
+        }
+        if let Some(c) = cause {
+            return c.to_string();
+        }
+    }
+    raw
 }
 
 fn current_unix_secs() -> i64 {

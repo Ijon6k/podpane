@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px, transparent_black,
@@ -36,6 +37,8 @@ pub fn render_window_title_bar(
     };
     let sidebar_collapsed = state.sidebar_collapsed;
     let has_tasks = !state.tasks.is_empty();
+    let unread_errors = state.unread_error_count();
+    let unread_notifs = state.unread_notification_count();
     let active_overlay = state.active_overlay;
 
     let mut bar = TitleBar::new()
@@ -138,23 +141,54 @@ pub fn render_window_title_bar(
                     .gap(px(4.0))
                     .pr(px(4.0))
                     .child(
-                        IconButton::new("titlebar-activity-btn", IconName::Activity)
-                            .active(has_tasks || active_overlay == ActiveOverlay::Activity)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.state.update(cx, |s, _| {
-                                    s.active_overlay =
-                                        if s.active_overlay == ActiveOverlay::Activity {
-                                            ActiveOverlay::None
-                                        } else {
-                                            ActiveOverlay::Activity
-                                        };
-                                });
-                                if this.state.read(cx).active_overlay == ActiveOverlay::Activity {
-                                    use gpui_kit::Focusable as _;
-                                    this.focus_handle(cx).focus(window, cx);
-                                }
-                                cx.notify();
-                            })),
+                        div()
+                            .relative()
+                            .child(
+                                IconButton::new("titlebar-activity-btn", IconName::Activity)
+                                    .active(
+                                        has_tasks
+                                            || unread_notifs > 0
+                                            || active_overlay == ActiveOverlay::Activity,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.state.update(cx, |s, _| {
+                                            s.active_overlay =
+                                                if s.active_overlay == ActiveOverlay::Activity {
+                                                    ActiveOverlay::None
+                                                } else {
+                                                    s.mark_all_notifications_read();
+                                                    ActiveOverlay::Activity
+                                                };
+                                        });
+                                        if this.state.read(cx).active_overlay
+                                            == ActiveOverlay::Activity
+                                        {
+                                            use gpui_kit::Focusable as _;
+                                            this.focus_handle(cx).focus(window, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(
+                                unread_errors > 0 || unread_notifs > 0 || has_tasks,
+                                |wrap| {
+                                    let dot_color = if unread_errors > 0 {
+                                        tokens.status_rose
+                                    } else {
+                                        tokens.accent_default
+                                    };
+                                    wrap.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(3.0))
+                                            .right(px(3.0))
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(99.0))
+                                            .bg(dot_color),
+                                    )
+                                },
+                            ),
                     )
                     .child(IconButton::new("titlebar-theme-btn", theme_icon).on_click(
                         |_, window: &mut Window, cx: &mut App| {

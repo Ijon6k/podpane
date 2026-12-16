@@ -21,10 +21,12 @@ use podpane_engine::{
     FileEditability, GuardedEngine, HostSnapshot, HttpEngineClient, LogOptions,
     MAX_EDITABLE_FILE_BYTES, PodAction, PodmanEngine, PruneFilterOptions, SessionKey, SessionKind,
     SessionMultiplexer, StaticRuntime, StaticSiteSpec, SystemdAction, TopologyColumn, TopologyMode,
-    build_compose_command, build_git_clone_command, build_git_pull_rebuild_command,
-    build_journalctl_command, build_save_quadlet_path, build_systemctl_command,
-    build_topology_graph, calculate_dry_run_prune, check_stack_file_editable, diagnose_error,
-    generate_static_dockerfile, reconstruct_run_command, ssh_port_forward_command,
+    build_compose_command, build_container_exec_shell_cmd, build_git_clone_command,
+    build_git_pull_rebuild_command, build_host_shell_cmd, build_journalctl_command,
+    build_save_quadlet_path, build_systemctl_command, build_topology_graph,
+    calculate_dry_run_prune, check_stack_file_editable, diagnose_error,
+    extract_engine_error_message, generate_static_dockerfile, parse_docker_stats_tsv,
+    parse_human_size_bytes, reconstruct_run_command, ssh_port_forward_command,
     validate_zip_entry_path,
 };
 use podpane_platform::wsl::WslProbeResult;
@@ -128,6 +130,21 @@ fn mock_http_payload(req_line: &str) -> (&'static str, &'static str, Vec<u8>) {
         )
     } else if req_line.starts_with("POST /containers/abc123def456/stop") {
         ("204 No Content", "", Vec::new())
+    } else if req_line.starts_with("POST /containers/already_stopped/stop")
+        || req_line.starts_with("POST /containers/already_running/start")
+    {
+        ("304 Not Modified", "", Vec::new())
+    } else if req_line
+        .starts_with("DELETE /v4.0.0/libpod/containers/db_dep?force=true&v=false&depend=true")
+    {
+        ("204 No Content", "", Vec::new())
+    } else if req_line.starts_with("DELETE /containers/fail_dep?") {
+        let json = r#"{"cause":"container already exists","message":"container db has dependent containers which must be removed before it: app"}"#;
+        (
+            "500 Internal Server Error",
+            "Content-Type: application/json\r\n",
+            json.as_bytes().to_vec(),
+        )
     } else if req_line.starts_with("GET /containers/abc123def456/changes") {
         let json = r#"[
             {"Path": "/tmp/added.txt", "Kind": 1},
@@ -386,7 +403,7 @@ async fn guarded_engine_blocks_mutations_with_zero_requests_in_safe_mode() {
     let stop_err = engine.stop_container(&cid, Some(10)).await.unwrap_err();
     assert!(matches!(stop_err, EngineError::WriteLocked { .. }));
     let rm_err = engine
-        .remove_container(&cid, true, false)
+        .remove_container(&cid, true, false, false)
         .await
         .unwrap_err();
     assert!(matches!(rm_err, EngineError::WriteLocked { .. }));
@@ -1470,4 +1487,92 @@ Filesystem 1B-blocks Used Available Use% Mounted on
     assert_eq!(bulk[0].sample.memory_bytes, 39_202_816);
     assert_eq!(bulk[0].sample.net_rx_bytes, 1604);
     assert_eq!(bulk[0].sample.net_tx_bytes, 308);
+}
+
+#[tokio::test]
+async fn http_304_start_stop_is_idempotent_and_podman_depend_and_error_json_parse() {
+    let (connector, _requests, shutdown) = spawn_mock_engine_server();
+    let client = HttpEngineClient::new(connector, RuntimeKind::PodmanRootless);
+
+    // 304 Not Modified must succeed cleanly without surfacing an error.
+    client
+        .stop_container(&ContainerId::new("already_stopped"), Some(10))
+        .await
+        .unwrap();
+    client
+        .start_container(&ContainerId::new("already_running"))
+        .await
+        .unwrap();
+
+    // Podman depend=true hits /v4.0.0/libpod/containers/...&depend=true.
+    client
+        .remove_container(&ContainerId::new("db_dep"), true, false, true)
+        .await
+        .unwrap();
+
+    // JSON error body extracts clean message without raw JSON wrapper.
+    let err = client
+        .remove_container(&ContainerId::new("fail_dep"), true, false, false)
+        .await
+        .unwrap_err();
+    match err {
+        EngineError::Http { status, message } => {
+            assert_eq!(status, 500);
+            assert_eq!(
+                message,
+                "container db has dependent containers which must be removed before it: app"
+            );
+        }
+        other => panic!("expected Http 500 error, got {other:?}"),
+    }
+
+    let _ = shutdown.send(());
+}
+
+#[test]
+fn engine_error_extractor_docker_cli_stats_and_shell_builders() {
+    let msg = extract_engine_error_message(
+        br#"{"cause":"container already exists","message":"has dependent containers"}"#,
+        hyper::StatusCode::INTERNAL_SERVER_ERROR,
+    );
+    assert_eq!(msg, "has dependent containers");
+    assert_eq!(
+        extract_engine_error_message(b"", hyper::StatusCode::NOT_MODIFIED),
+        "304 Not Modified"
+    );
+
+    assert_eq!(parse_human_size_bytes("2.5MB"), 2_500_000);
+    assert_eq!(parse_human_size_bytes("10MiB"), 10 * 1024 * 1024);
+    assert_eq!(
+        parse_human_size_bytes("1.5GiB"),
+        (1.5 * 1024.0 * 1024.0 * 1024.0) as u64
+    );
+    assert_eq!(parse_human_size_bytes("--"), 0);
+
+    let tsv = "\
+aaaa1111\t1.25%\t25.4MiB / 3.71GiB\t1.2kB / 500B\t12
+bbbb2222\t0.00%\t2.5MB / 3.71GB\t0B / 0B\t3
+";
+    let parsed = parse_docker_stats_tsv(tsv);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].container_id, "aaaa1111");
+    assert!((parsed[0].cpu_percent - 1.25).abs() < 0.001);
+    assert_eq!(parsed[0].pids, 12);
+    assert_eq!(parsed[0].net_rx_bytes, 1200);
+    assert_eq!(parsed[0].net_tx_bytes, 500);
+    assert_eq!(parsed[1].memory_bytes, 2_500_000);
+    assert_eq!(parsed[1].pids, 3);
+
+    let docker_cmd =
+        build_container_exec_shell_cmd(RuntimeKind::Docker, "web-1", Some("/app"), "ls -la");
+    assert!(docker_cmd.starts_with("docker exec 'web-1' sh -c "));
+    assert!(docker_cmd.contains("__PODPANE_PWD__="));
+
+    let podman_cmd =
+        build_container_exec_shell_cmd(RuntimeKind::PodmanRootless, "n8n", None, "pwd");
+    assert!(podman_cmd.starts_with("podman exec 'n8n' sh -c "));
+
+    let host_cmd = build_host_shell_cmd(Some("/home/pixy/stacks"), "ls");
+    assert!(host_cmd.contains("cd '/home/pixy/stacks'"));
+    assert!(host_cmd.contains("__PODPANE_PWD__="));
 }

@@ -59,6 +59,12 @@ pub struct ContainerSummary {
     pub ports: Vec<PortBinding>,
     pub cpu_percent: f64,
     pub memory_bytes: u64,
+    #[serde(default)]
+    pub net_rx_bytes: u64,
+    #[serde(default)]
+    pub net_tx_bytes: u64,
+    #[serde(default)]
+    pub pids: u64,
     pub created_unix: i64,
     pub update_available: bool,
 }
@@ -80,6 +86,9 @@ impl ContainerSummary {
             ports: Vec::new(),
             cpu_percent: 0.0,
             memory_bytes: 0,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            pids: 0,
             created_unix: 0,
             update_available: false,
         }

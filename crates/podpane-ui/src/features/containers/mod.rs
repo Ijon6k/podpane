@@ -7,7 +7,6 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, div, px,
 };
 use podpane_core::model::{ContainerInspect, ContainerState, ContainerSummary, WritableDiffKind};
-use podpane_engine::{SessionKey, SessionKind};
 
 use crate::components::{
     BadgeTone, EmptyState, IconButton, PaneButton, SectionCard, StatusBadge, StatusDot, StatusTone,
@@ -411,9 +410,9 @@ pub fn render_containers(state: &AppState, cx: &mut Context<crate::shell::AppRoo
                                         .compact_height()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            let key = SessionKey::new(
+                                            let key = podpane_engine::SessionKey::new(
                                                 host_for_stack.clone(),
-                                                SessionKind::StackLogs,
+                                                podpane_engine::SessionKind::StackLogs,
                                                 stack_for_logs.clone(),
                                             );
                                             let title = format!("Stack · {stack_for_logs}");
@@ -506,32 +505,38 @@ fn render_list_header(cx: &gpui_kit::App) -> AnyElement {
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .text_color(tokens.text_muted)
         .child(div().w(px(20.0)).child(""))
-        .child(div().w(px(160.0)).child("Container"))
+        .child(div().w(px(210.0)).child("Container"))
         .child(div().flex_1().min_w(px(140.0)).child("Image"))
-        .child(div().w(px(110.0)).child("Ports"))
-        .child(div().w(px(64.0)).child("CPU"))
-        .child(div().w(px(74.0)).child("Memory"))
+        .child(div().w(px(120.0)).child("Ports"))
         .child(div().w(px(90.0)).child("Status"))
-        .child(div().w(px(176.0)).child("Actions"))
+        .child(div().w(px(220.0)).child("Actions"))
         .into_any_element()
 }
 
 fn render_container_row(
     ctr: &ContainerSummary,
     state: &AppState,
-    host_id: &podpane_core::model::HostId,
+    _host_id: &podpane_core::model::HostId,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> AnyElement {
     let tokens = cx.podpane_theme().tokens.clone();
     let is_selected = state.selected_containers.contains(ctr.id.as_str());
+    let is_running = matches!(ctr.state, ContainerState::Running);
     let (tone, status_label) = container_status_badge(&ctr.state);
+    let badge_tone = match tone {
+        StatusTone::Green => BadgeTone::Green,
+        StatusTone::Rose => BadgeTone::Rose,
+        StatusTone::Amber => BadgeTone::Amber,
+        StatusTone::Muted => BadgeTone::Neutral,
+    };
     let port_text = format_ports_compact(&ctr.ports);
 
     let id_check = ctr.id.clone();
     let id_inspect = ctr.id.clone();
+    let id_toggle = ctr.id.clone();
+    let id_restart = ctr.id.clone();
     let id_shell = ctr.id.clone();
     let name_shell = ctr.name.clone();
-    let host_shell = host_id.clone();
     let id_logs = ctr.id.clone();
     let name_logs = ctr.name.clone();
     let id_ports = ctr.id.clone();
@@ -597,7 +602,7 @@ fn render_container_row(
         )
         .child(
             div()
-                .w(px(160.0))
+                .w(px(210.0))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -605,6 +610,8 @@ fn render_container_row(
                 .child(StatusDot::new(tone))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(13.0))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(tokens.text_primary)
@@ -629,7 +636,7 @@ fn render_container_row(
             div()
                 .id(format!("ctr-port-{}", ctr.id.as_str()))
                 .test_support()
-                .w(px(110.0))
+                .w(px(120.0))
                 .font_family("JetBrains Mono")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
@@ -647,50 +654,64 @@ fn render_container_row(
         )
         .child(
             div()
-                .w(px(64.0))
-                .font_family("JetBrains Mono")
-                .text_size(px(11.0))
-                .text_color(tokens.text_secondary)
-                .child(format!("{:.1}%", ctr.cpu_percent)),
+                .w(px(90.0))
+                .child(StatusBadge::new(status_label, badge_tone)),
         )
         .child(
             div()
-                .w(px(74.0))
-                .font_family("JetBrains Mono")
-                .text_size(px(11.0))
-                .text_color(tokens.text_secondary)
-                .child(format_bytes_compact(ctr.memory_bytes)),
-        )
-        .child(div().w(px(90.0)).child(StatusBadge::new(
-            status_label,
-            match tone {
-                StatusTone::Green => BadgeTone::Green,
-                StatusTone::Rose => BadgeTone::Rose,
-                StatusTone::Amber => BadgeTone::Amber,
-                StatusTone::Muted => BadgeTone::Neutral,
-            },
-        )))
-        .child(
-            div()
-                .w(px(176.0))
+                .w(px(220.0))
                 .flex()
                 .items_center()
                 .gap(px(4.0))
                 .child(
-                    IconButton::new(format!("ctr-sh-{}", ctr.id.as_str()), IconName::Terminal)
+                    PaneButton::new(
+                        format!(
+                            "ctr-{}-{}",
+                            if is_running { "stop" } else { "start" },
+                            ctr.id.as_str()
+                        ),
+                        if is_running { "Stop" } else { "Start" },
+                    )
+                    .secondary()
+                    .compact_height()
+                    .when(!is_running, |b| b.icon(IconName::Play))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let action = if is_running {
+                            ContainerBulkAction::Stop
+                        } else {
+                            ContainerBulkAction::Start
+                        };
+                        this.trigger_containers_action(vec![id_toggle.clone()], action, cx);
+                    })),
+                )
+                .when(is_running, |row| {
+                    row.child(
+                        IconButton::new(
+                            format!("ctr-restart-{}", ctr.id.as_str()),
+                            IconName::RotateCw,
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            let key = SessionKey::new(
-                                host_shell.clone(),
-                                SessionKind::ContainerShell,
-                                id_shell.as_str(),
+                            this.trigger_containers_action(
+                                vec![id_restart.clone()],
+                                ContainerBulkAction::Restart,
+                                cx,
                             );
-                            let title = format!("{name_shell} (sh)");
-                            this.state.update(cx, |s, _| {
-                                s.open_session(key.clone(), title);
-                                s.push_session_line(&key, format!("# attached to {name_shell}"));
-                            });
-                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    IconButton::new(format!("ctr-sh-{}", ctr.id.as_str()), IconName::Terminal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.trigger_open_container_shell(
+                                id_shell.clone(),
+                                name_shell.clone(),
+                                is_running,
+                                window,
+                                cx,
+                            );
                         })),
                 )
                 .child(
@@ -733,13 +754,28 @@ fn render_container_card(
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> AnyElement {
     let tokens = cx.podpane_theme().tokens.clone();
+    let is_running = matches!(ctr.state, ContainerState::Running);
     let (tone, status_label) = container_status_badge(&ctr.state);
+    let badge_tone = match tone {
+        StatusTone::Green => BadgeTone::Green,
+        StatusTone::Rose => BadgeTone::Rose,
+        StatusTone::Amber => BadgeTone::Amber,
+        StatusTone::Muted => BadgeTone::Neutral,
+    };
     let id_inspect = ctr.id.clone();
+    let id_toggle = ctr.id.clone();
+    let id_shell = ctr.id.clone();
+    let name_shell = ctr.name.clone();
+    let id_logs = ctr.id.clone();
+    let name_logs = ctr.name.clone();
+    let id_remove = ctr.id.clone();
+    let name_remove = ctr.name.clone();
+    let ports_label = format_ports_compact(&ctr.ports);
 
     div()
         .id(format!("ctr-card-{}", ctr.id.as_str()))
         .test_support()
-        .w(px(280.0))
+        .w(px(308.0))
         .p(px(14.0))
         .rounded(tokens.radius_card)
         .bg(tokens.bg_elevated)
@@ -747,7 +783,7 @@ fn render_container_card(
         .border_color(tokens.line_hairline)
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .cursor_pointer()
         .hover(|s| s.border_color(tokens.line_strong))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -755,44 +791,169 @@ fn render_container_card(
         }))
         .child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
                         .child(StatusDot::new(tone))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(13.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary)
+                                .truncate()
                                 .child(ctr.name.clone()),
                         ),
                 )
-                .child(StatusBadge::new(status_label, BadgeTone::Neutral)),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(StatusBadge::new(status_label, badge_tone)),
+                ),
         )
         .child(
             div()
-                .font_family("JetBrains Mono")
-                .text_size(px(11.0))
-                .text_color(tokens.text_secondary)
-                .truncate()
-                .child(ctr.image.clone()),
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(11.0))
+                        .text_color(tokens.text_secondary)
+                        .truncate()
+                        .child(ctr.image.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .truncate()
+                                .child(format!("Ports: {ports_label}")),
+                        )
+                        .when_some(ctr.stack.clone(), |row, stack_name| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(StatusBadge::new(stack_name, BadgeTone::Neutral)),
+                            )
+                        }),
+                ),
         )
         .child(
             div()
-                .font_family("JetBrains Mono")
-                .text_size(px(11.0))
-                .text_color(tokens.text_muted)
-                .child(format!(
-                    "CPU {:.1}% · {} · {}",
-                    ctr.cpu_percent,
-                    format_bytes_compact(ctr.memory_bytes),
-                    format_ports_compact(&ctr.ports)
-                )),
+                .w_full()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(tokens.line_hairline)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    PaneButton::new(
+                        format!(
+                            "ctr-card-{}-{}",
+                            if is_running { "stop" } else { "start" },
+                            ctr.id.as_str()
+                        ),
+                        if is_running { "Stop" } else { "Start" },
+                    )
+                    .secondary()
+                    .compact_height()
+                    .when(!is_running, |b| b.icon(IconName::Play))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let action = if is_running {
+                            ContainerBulkAction::Stop
+                        } else {
+                            ContainerBulkAction::Start
+                        };
+                        this.trigger_containers_action(vec![id_toggle.clone()], action, cx);
+                    })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            IconButton::new(
+                                format!("ctr-card-sh-{}", ctr.id.as_str()),
+                                IconName::Terminal,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.trigger_open_container_shell(
+                                        id_shell.clone(),
+                                        name_shell.clone(),
+                                        is_running,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            IconButton::new(
+                                format!("ctr-card-lg-{}", ctr.id.as_str()),
+                                IconName::ScrollText,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.trigger_container_logs(
+                                        id_logs.clone(),
+                                        name_logs.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            IconButton::new(
+                                format!("ctr-card-rm-{}", ctr.id.as_str()),
+                                IconName::Trash,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.update(cx, |s, _| {
+                                        s.pending_confirm =
+                                            Some(ConfirmActionKind::RemoveContainer {
+                                                id: id_remove.clone(),
+                                                name: name_remove.clone(),
+                                            });
+                                        s.active_overlay = ActiveOverlay::ConfirmAction;
+                                    });
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -861,6 +1022,25 @@ fn render_container_inspect(
                                     this.trigger_containers_action(vec![id.clone()], action, cx);
                                 }
                             })),
+                        )
+                        .child(
+                            PaneButton::new("ctr-insp-shell", "Shell")
+                                .secondary()
+                                .compact_height()
+                                .icon(IconName::Terminal)
+                                .on_click(cx.listener({
+                                    let id = cid.clone();
+                                    let name = inspect.summary.name.clone();
+                                    move |this, _, window, cx| {
+                                        this.trigger_open_container_shell(
+                                            id.clone(),
+                                            name.clone(),
+                                            is_running,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
                         )
                         .child(
                             PaneButton::new("ctr-insp-copy-run", "Copy run")

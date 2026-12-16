@@ -6,7 +6,7 @@ use gpui_kit::{
 use podpane_core::model::EventSeverity;
 
 use crate::components::{BadgeTone, EmptyState, SectionCard, StatusBadge};
-use crate::state::AppState;
+use crate::state::{AppState, format_utc_hms};
 use crate::theme::PodpaneThemeExt;
 
 pub fn render_events(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) -> AnyElement {
@@ -44,10 +44,31 @@ pub fn render_events(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) 
                             cx,
                         ))
                         .child(event_filter_pill(
+                            "evt-filter-image",
+                            "Image",
+                            "image",
+                            state.event_type_filter == "image",
+                            cx,
+                        ))
+                        .child(event_filter_pill(
+                            "evt-filter-volume",
+                            "Volume",
+                            "volume",
+                            state.event_type_filter == "volume",
+                            cx,
+                        ))
+                        .child(event_filter_pill(
                             "evt-filter-network",
                             "Network",
                             "network",
                             state.event_type_filter == "network",
+                            cx,
+                        ))
+                        .child(event_filter_pill(
+                            "evt-filter-pod",
+                            "Pod",
+                            "pod",
+                            state.event_type_filter == "pod",
                             cx,
                         )),
                 )
@@ -109,7 +130,7 @@ pub fn render_events(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) 
                                         .text_size(px(11.0))
                                         .font_family("JetBrains Mono")
                                         .text_color(tokens.text_muted)
-                                        .child(format!("t={}", evt.timestamp_unix)),
+                                        .child(format_utc_hms(evt.timestamp_unix)),
                                 )
                         }))
                         .into_any_element()

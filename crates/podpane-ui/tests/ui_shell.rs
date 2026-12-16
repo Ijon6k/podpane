@@ -15,8 +15,9 @@ use podpane_core::theme::{BackdropStyle, PodpaneTheme};
 use podpane_engine::{SessionKey, SessionKind, TopologyMode};
 use podpane_platform::AppPaths;
 use podpane_ui::state::{
-    ActiveOverlay, AppRoute, ContainerSortField, ContainerViewMode, DeploySubTab, MonitoringSubTab,
-    PodsSubTab, SettingsTab, StackFileItem, StackFolderItem, StackSourceKind,
+    ActiveOverlay, ActivityTab, AppRoute, ContainerSortField, ContainerViewMode, DeploySubTab,
+    ImageSortField, MetricsWindow, MonitoringSubTab, NotificationSeverity, PodsSubTab, SettingsTab,
+    StackFileItem, StackFolderItem, StackSourceKind, format_utc_hms, strip_ansi_codes,
 };
 use podpane_ui::theme::PodpaneThemeExt;
 use podpane_ui::{AppRoot, apply_theme, bind_default_keys};
@@ -1166,6 +1167,112 @@ fn deploy_compose_entry_hub_modals_and_workspace_guardrails(cx: &mut TestAppCont
         // Back button returns cleanly to 04a Entry Hub
         window.click("compose-back-hub-btn", cx);
         assert_eq!(root.read(cx).state().read(cx).selected_stack_folder, None);
+    })
+    .unwrap();
+}
+
+#[test]
+fn utf8_sort_labels_ansi_stripper_and_utc_formatter_work_cleanly() {
+    assert_eq!(ContainerSortField::CpuDesc.label(), "CPU ↓");
+    assert_eq!(ContainerSortField::NameAsc.label(), "Name A–Z");
+    assert_eq!(ImageSortField::SizeDesc.label(), "Size ↓");
+
+    let dirty = "\x1b[4m>>>> Executing compose\x1b[0m\r\n\x1b[31mERROR\x1b[0m";
+    assert_eq!(strip_ansi_codes(dirty), ">>>> Executing compose\nERROR");
+    assert_eq!(format_utc_hms(1_700_000_000), "22:13:20 UTC");
+}
+
+#[gpui_kit::test]
+fn notifications_monitoring_tree_host_shell_and_confirm_dependents_work(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                let mut c1 = ContainerSummary::new(
+                    ContainerId::new("c1"),
+                    "n8n",
+                    "n8nio/n8n:latest",
+                    ContainerState::Running,
+                );
+                c1.stack = Some("n8n".to_string());
+                c1.cpu_percent = 12.4;
+                c1.memory_bytes = 256 * 1024 * 1024;
+                c1.net_rx_bytes = 4096;
+                c1.net_tx_bytes = 2048;
+                c1.pids = 18;
+                s.containers.push(c1);
+
+                s.push_notification(
+                    NotificationSeverity::Error,
+                    "Compose failed",
+                    "exit status 1",
+                );
+                s.push_notification(NotificationSeverity::Info, "Host ready", "Connected");
+            });
+        });
+
+        window.render_frame(cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).unread_notification_count(),
+            2
+        );
+        assert_eq!(root.read(cx).state().read(cx).unread_error_count(), 1);
+
+        // Open Notification history from toast bar -> marks unread as read
+        window.click("notice-view-history", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::Activity
+        );
+        assert_eq!(
+            root.read(cx).state().read(cx).unread_notification_count(),
+            0
+        );
+        window.click("activity-tab-tasks", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).activity_tab,
+            ActivityTab::Tasks
+        );
+        window.click("activity-tab-notifs", cx);
+        window.click("activity-clear-notifs", cx);
+        assert!(root.read(cx).state().read(cx).notifications.is_empty());
+        window.press("escape", cx);
+
+        // Monitoring Tree / Flat / Anomalies / 1m window
+        window.click("nav-monitoring", cx);
+        window.click("mon-win-1m", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).metrics_window,
+            MetricsWindow::Min1
+        );
+        window.click("mon-mode-flat", cx);
+        assert!(!root.read(cx).state().read(cx).monitoring_tree_mode);
+        window.click("mon-mode-tree", cx);
+        assert!(root.read(cx).state().read(cx).monitoring_tree_mode);
+        window.click("mon-filter-anomalies", cx);
+        assert!(root.read(cx).state().read(cx).monitoring_anomalies_only);
+        window.click("mon-filter-anomalies", cx);
+
+        // Host shell button opens interactive terminal bar
+        window.click("drawer-host-shell-btn", cx);
+        assert!(root.read(cx).state().read(cx).drawer_expanded);
+        assert!(window.find("drawer-terminal-run").bounds().size.width > px(0.0));
+
+        // Confirm remove dependents checkbox toggles cleanly
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.pending_confirm = Some(podpane_ui::state::ConfirmActionKind::RemoveContainer {
+                    id: ContainerId::new("c1"),
+                    name: "n8n".to_string(),
+                });
+                s.active_overlay = ActiveOverlay::ConfirmAction;
+            });
+        });
+        window.render_frame(cx);
+        assert!(root.read(cx).state().read(cx).remove_dependents_checked);
+        window.click("confirm-dependents-toggle", cx);
+        assert!(!root.read(cx).state().read(cx).remove_dependents_checked);
     })
     .unwrap();
 }

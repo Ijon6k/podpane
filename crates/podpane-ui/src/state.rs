@@ -162,12 +162,37 @@ pub struct DrawerEnvRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrawerSession {
     pub id: String,
+    pub target_id: String,
     pub title: String,
     pub kind: DrawerSessionKind,
     pub lines: Vec<String>,
+    pub cwd: String,
     pub paused: bool,
     pub follow: bool,
     pub env_rows: Vec<DrawerEnvRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationEntry {
+    pub id: u64,
+    pub severity: NotificationSeverity,
+    pub title: String,
+    pub detail: String,
+    pub timestamp: String,
+    pub read: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityTab {
+    Notifications,
+    Tasks,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,11 +247,11 @@ pub enum ContainerSortField {
 impl ContainerSortField {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CpuDesc => "CPU â†“",
-            Self::MemoryDesc => "Memory â†“",
-            Self::NameAsc => "Name Aâ€“Z",
+            Self::CpuDesc => "CPU ↓",
+            Self::MemoryDesc => "Memory ↓",
+            Self::NameAsc => "Name A–Z",
             Self::Status => "Status",
-            Self::CreatedDesc => "Created â†“",
+            Self::CreatedDesc => "Created ↓",
         }
     }
 
@@ -272,9 +297,9 @@ pub enum ImageSortField {
 impl ImageSortField {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::SizeDesc => "Size â†“",
-            Self::CreatedDesc => "Created â†“",
-            Self::NameAsc => "Name Aâ€“Z",
+            Self::SizeDesc => "Size ↓",
+            Self::CreatedDesc => "Created ↓",
+            Self::NameAsc => "Name A–Z",
         }
     }
 
@@ -341,6 +366,7 @@ pub enum MonitoringSubTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricsWindow {
+    Min1,
     Min5,
     Min15,
     Hour1,
@@ -587,11 +613,18 @@ pub struct AppState {
     pub write_lock: WriteLockMode,
     pub telemetry: HostTelemetry,
     pub cpu_history: Vec<f32>,
+    pub memory_history: Vec<f32>,
+    pub container_cpu_history: HashMap<String, Vec<f32>>,
     pub stacks: Vec<StackRowItem>,
     pub attention_items: Vec<AttentionItem>,
     pub sessions: Vec<DrawerSession>,
     pub active_session_id: Option<String>,
+    pub session_cwds: HashMap<String, String>,
+    pub terminal_busy_sessions: BTreeSet<String>,
     pub tasks: Vec<BackgroundTask>,
+    pub notifications: Vec<NotificationEntry>,
+    pub next_notification_id: u64,
+    pub activity_tab: ActivityTab,
     pub active_overlay: ActiveOverlay,
     pub connect_mode: ConnectHostMode,
     pub ssh_auth_method: SshAuthMethod,
@@ -641,6 +674,7 @@ pub struct AppState {
     pub network_search: String,
     pub inspected_network: Option<NetworkId>,
     pub pending_confirm: Option<ConfirmActionKind>,
+    pub remove_dependents_checked: bool,
     pub network_create_driver: String,
     pub network_create_internal: bool,
     pub network_create_ipv6: bool,
@@ -696,6 +730,10 @@ pub struct AppState {
     pub new_secret_name: String,
     pub new_secret_value: String,
     pub monitoring_sub_tab: MonitoringSubTab,
+    pub monitoring_tree_mode: bool,
+    pub monitoring_anomalies_only: bool,
+    pub collapsed_monitoring_stacks: BTreeSet<String>,
+    pub process_container_filter: Option<String>,
     pub metrics_window: MetricsWindow,
     pub storage_scale: StorageScale,
     pub storage_breakdown: StorageBreakdown,
@@ -768,11 +806,18 @@ impl AppState {
             write_lock: WriteLockMode::ReadOnly,
             telemetry: HostTelemetry::default(),
             cpu_history: Vec::new(),
+            memory_history: Vec::new(),
+            container_cpu_history: HashMap::new(),
             stacks: Vec::new(),
             attention_items: Vec::new(),
             sessions: Vec::new(),
             active_session_id: None,
+            session_cwds: HashMap::new(),
+            terminal_busy_sessions: BTreeSet::new(),
             tasks: Vec::new(),
+            notifications: Vec::new(),
+            next_notification_id: 1,
+            activity_tab: ActivityTab::Notifications,
             active_overlay: ActiveOverlay::None,
             connect_mode: ConnectHostMode::RemoteSsh,
             ssh_auth_method: SshAuthMethod::Auto,
@@ -822,6 +867,7 @@ impl AppState {
             network_search: String::new(),
             inspected_network: None,
             pending_confirm: None,
+            remove_dependents_checked: true,
             network_create_driver: "bridge".to_string(),
             network_create_internal: false,
             network_create_ipv6: false,
@@ -877,6 +923,10 @@ impl AppState {
             new_secret_name: String::new(),
             new_secret_value: String::new(),
             monitoring_sub_tab: MonitoringSubTab::Workloads,
+            monitoring_tree_mode: true,
+            monitoring_anomalies_only: false,
+            collapsed_monitoring_stacks: BTreeSet::new(),
+            process_container_filter: None,
             metrics_window: MetricsWindow::Min15,
             storage_scale: StorageScale::Absolute,
             storage_breakdown: StorageBreakdown::default(),
@@ -1112,29 +1162,44 @@ impl AppState {
             .multiplexer
             .sessions()
             .iter()
-            .map(|s| DrawerSession {
-                id: s.key.slug(),
-                title: s.title.clone(),
-                kind: match s.key.kind {
-                    SessionKind::ContainerShell => DrawerSessionKind::Terminal,
-                    SessionKind::ContainerLogs => DrawerSessionKind::Logs,
-                    SessionKind::StackLogs => DrawerSessionKind::StackLogs,
-                    SessionKind::EnvInspector => DrawerSessionKind::Env,
-                    SessionKind::HostShell => DrawerSessionKind::HostShell,
-                },
-                lines: s.visible_lines().into_iter().map(str::to_string).collect(),
-                paused: s.paused,
-                follow: s.follow,
-                env_rows: s
-                    .env_entries
-                    .iter()
-                    .map(|e| DrawerEnvRow {
-                        key: e.key.clone(),
-                        display_value: e.display_value().to_string(),
-                        is_secret: e.is_secret,
-                        revealed: e.revealed,
-                    })
-                    .collect(),
+            .map(|s| {
+                let id = s.key.slug();
+                let default_cwd = if s.key.kind == SessionKind::HostShell {
+                    "~"
+                } else {
+                    "/"
+                };
+                let cwd = self
+                    .session_cwds
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| default_cwd.to_string());
+                DrawerSession {
+                    id,
+                    target_id: s.key.target_id.clone(),
+                    title: s.title.clone(),
+                    kind: match s.key.kind {
+                        SessionKind::ContainerShell => DrawerSessionKind::Terminal,
+                        SessionKind::ContainerLogs => DrawerSessionKind::Logs,
+                        SessionKind::StackLogs => DrawerSessionKind::StackLogs,
+                        SessionKind::EnvInspector => DrawerSessionKind::Env,
+                        SessionKind::HostShell => DrawerSessionKind::HostShell,
+                    },
+                    lines: s.visible_lines().into_iter().map(str::to_string).collect(),
+                    cwd,
+                    paused: s.paused,
+                    follow: s.follow,
+                    env_rows: s
+                        .env_entries
+                        .iter()
+                        .map(|e| DrawerEnvRow {
+                            key: e.key.clone(),
+                            display_value: e.display_value().to_string(),
+                            is_secret: e.is_secret,
+                            revealed: e.revealed,
+                        })
+                        .collect(),
+                }
             })
             .collect();
         self.active_session_id = self
@@ -1142,6 +1207,67 @@ impl AppState {
             .active_key()
             .map(SessionKey::slug)
             .or_else(|| self.sessions.first().map(|s| s.id.clone()));
+    }
+
+    pub fn push_notification(
+        &mut self,
+        severity: NotificationSeverity,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        let title_str = title.into();
+        let detail_str = detail.into();
+        let id = self.next_notification_id;
+        self.next_notification_id = self.next_notification_id.saturating_add(1);
+        self.notifications.insert(
+            0,
+            NotificationEntry {
+                id,
+                severity,
+                title: title_str.clone(),
+                detail: detail_str.clone(),
+                timestamp: format_utc_hms(current_unix_secs()),
+                read: false,
+            },
+        );
+        if self.notifications.len() > 100 {
+            self.notifications.truncate(100);
+        }
+        let summary = if detail_str.is_empty() || detail_str == title_str {
+            title_str
+        } else {
+            format!("{title_str}: {detail_str}")
+        };
+        let single_line = summary.replace(['\r', '\n'], " ");
+        self.status_notice = Some(single_line);
+    }
+
+    pub fn unread_notification_count(&self) -> usize {
+        self.notifications.iter().filter(|n| !n.read).count()
+    }
+
+    pub fn unread_error_count(&self) -> usize {
+        self.notifications
+            .iter()
+            .filter(|n| !n.read && n.severity == NotificationSeverity::Error)
+            .count()
+    }
+
+    pub fn mark_all_notifications_read(&mut self) {
+        for n in &mut self.notifications {
+            n.read = true;
+        }
+    }
+
+    pub fn clear_notifications(&mut self) {
+        self.notifications.clear();
+    }
+
+    pub fn toggle_monitoring_stack(&mut self, stack_name: &str) {
+        if !self.collapsed_monitoring_stacks.remove(stack_name) {
+            self.collapsed_monitoring_stacks
+                .insert(stack_name.to_string());
+        }
     }
 
     pub fn apply_host_snapshot(&mut self, snapshot: HostSnapshot) {
@@ -1283,6 +1409,28 @@ impl AppState {
             self.cpu_history.remove(0);
         }
         self.cpu_history.push(cpu_sample);
+
+        let mem_sample = if self.telemetry.memory_total_bytes == 0 {
+            0.0
+        } else {
+            (self.telemetry.memory_used_bytes as f64 / self.telemetry.memory_total_bytes as f64)
+                .clamp(0.0, 1.0) as f32
+        };
+        if self.memory_history.len() >= 16 {
+            self.memory_history.remove(0);
+        }
+        self.memory_history.push(mem_sample);
+
+        for c in &snapshot.containers {
+            let entry = self
+                .container_cpu_history
+                .entry(c.id.as_str().to_string())
+                .or_default();
+            if entry.len() >= 12 {
+                entry.remove(0);
+            }
+            entry.push((c.cpu_percent as f32 / 100.0).clamp(0.0, 1.0));
+        }
     }
 
     pub fn refresh_active_host(&mut self) {
@@ -1880,11 +2028,11 @@ impl AppState {
         if let (Some(host), Some(engine)) = (host, engine) {
             let res: Result<(), EngineError> = match &action {
                 ConfirmActionKind::RemoveContainer { id, .. } => {
-                    engine.remove_container(&host, id, true)
+                    engine.remove_container(&host, id, true, self.remove_dependents_checked)
                 }
-                ConfirmActionKind::BulkRemoveContainers { ids } => ids
-                    .iter()
-                    .try_for_each(|id| engine.remove_container(&host, id, true)),
+                ConfirmActionKind::BulkRemoveContainers { ids } => ids.iter().try_for_each(|id| {
+                    engine.remove_container(&host, id, true, self.remove_dependents_checked)
+                }),
                 ConfirmActionKind::RemoveImage { id, .. } => engine.remove_image(&host, id, false),
                 ConfirmActionKind::RemoveVolume { name } => {
                     engine.remove_volume(&host, name, false)
@@ -1905,7 +2053,11 @@ impl AppState {
                     return;
                 }
                 Err(err) => {
-                    self.status_notice = Some(err.to_string());
+                    self.push_notification(
+                        NotificationSeverity::Error,
+                        "Action failed",
+                        err.to_string(),
+                    );
                 }
             }
         }
@@ -1945,7 +2097,11 @@ impl AppState {
                     return;
                 }
                 Err(err) => {
-                    self.status_notice = Some(err.to_string());
+                    self.push_notification(
+                        NotificationSeverity::Error,
+                        "Action failed",
+                        err.to_string(),
+                    );
                 }
             }
         } else {
@@ -2882,6 +3038,10 @@ impl AppState {
             0.35, 0.42, 0.48, 0.54, 0.62, 0.56, 0.72, 0.78, 0.88, 0.94, 0.96, 0.90, 0.92, 0.93,
             0.95, 0.92,
         ];
+        self.memory_history = vec![
+            0.22, 0.24, 0.25, 0.24, 0.26, 0.26, 0.27, 0.28, 0.27, 0.26, 0.27, 0.28, 0.27, 0.26,
+            0.27, 0.27,
+        ];
         self.stacks = vec![
             StackRowItem {
                 name: "web-stack".to_string(),
@@ -2895,14 +3055,14 @@ impl AppState {
                 kind_badge: "Containers".to_string(),
                 status_summary: "1 / 2 running (1 OOMKilled)".to_string(),
                 healthy: false,
-                cpu_text: "â€”".to_string(),
+                cpu_text: "—".to_string(),
             },
         ];
         self.attention_items = vec![
             AttentionItem {
                 id: "oom".to_string(),
                 title: "seed-migrator exited (OOMKilled)".to_string(),
-                detail: "Exited 14m ago Â· Exit code 137".to_string(),
+                detail: "Exited 14m ago · Exit code 137".to_string(),
                 action_label: "Logs".to_string(),
                 target_route: AppRoute::Containers,
                 is_error: true,
@@ -3028,7 +3188,7 @@ impl AppState {
             "api-gateway",
         );
         self.multiplexer
-            .open_or_focus(logs_key.clone(), "Logs Â· api-gateway");
+            .open_or_focus(logs_key.clone(), "Logs · api-gateway");
         self.multiplexer.push_line(
             &logs_key,
             "2026-12-15T10:12:04Z INFO listening on 0.0.0.0:8080",
@@ -3252,4 +3412,59 @@ impl AppState {
         self.pod_count = self.pods.len();
         self.anomaly_count = 1;
     }
+}
+
+pub fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+pub fn format_utc_hms(timestamp_unix: i64) -> String {
+    if timestamp_unix <= 0 {
+        return "00:00:00".to_string();
+    }
+    let day_secs = timestamp_unix.rem_euclid(86_400);
+    let h = day_secs / 3_600;
+    let m = (day_secs % 3_600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek().copied() == Some('\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = chars.next();
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
 }

@@ -1,18 +1,20 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
-use crate::components::{IconButton, StatusDot, StatusTone};
+use crate::components::{IconButton, PaneButton, StatusDot, StatusTone};
 use crate::icons::lucide_icon;
 use crate::state::{AppState, DrawerSessionKind};
 use crate::theme::PodpaneThemeExt;
 
 pub fn render_inspector_drawer(
     state: &AppState,
+    terminal_cmd_input: &Entity<InputState>,
     window: &Window,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> impl IntoElement {
@@ -25,7 +27,7 @@ pub fn render_inspector_drawer(
     } else if state.drawer_maximized {
         px(max_h)
     } else {
-        px(state.drawer_height.clamp(140.0, max_h))
+        px(state.drawer_height.clamp(160.0, max_h))
     };
 
     let active_session = state
@@ -50,6 +52,28 @@ pub fn render_inspector_drawer(
     } else {
         tokens.line_strong
     };
+
+    let is_interactive_shell = active_session.is_some_and(|s| {
+        matches!(
+            s.kind,
+            DrawerSessionKind::Terminal | DrawerSessionKind::HostShell
+        )
+    });
+    let shell_prompt = active_session.map_or_else(
+        || "$".to_string(),
+        |s| {
+            let short_cwd = if s.cwd.len() > 28 {
+                format!("…{}", &s.cwd[s.cwd.len() - 27..])
+            } else {
+                s.cwd.clone()
+            };
+            format!("{}:{}$", s.title, short_cwd)
+        },
+    );
+    let shell_busy = active_session.is_some_and(|s| state.terminal_busy_sessions.contains(&s.id));
+    let shell_ext_container = active_session
+        .and_then(|s| (s.kind == DrawerSessionKind::Terminal).then(|| s.target_id.clone()));
+    let active_clear_id = active_session.map(|s| s.id.clone());
 
     div()
         .id("inspector-drawer")
@@ -207,6 +231,30 @@ pub fn render_inspector_drawer(
                                     ),
                             )
                         }),
+                )
+                .child(
+                    div()
+                        .id("drawer-host-shell-btn")
+                        .test_support()
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(tokens.radius_control)
+                        .bg(tokens.bg_control)
+                        .border_1()
+                        .border_color(tokens.line_hairline)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(tokens.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(tokens.bg_hover).text_color(tokens.text_primary))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger_open_host_shell(window, cx);
+                        }))
+                        .child(lucide_icon(IconName::Server, px(11.0), tokens.accent_fg))
+                        .child("+ Host Shell"),
                 )
                 .child(div().flex_1())
                 .when_some(active_session, |bar, session| {
@@ -417,7 +465,19 @@ pub fn render_inspector_drawer(
                             .flex_col()
                             .gap(px(2.0))
                             .children(session.lines.iter().map(|line| {
-                                div().text_color(tokens.text_secondary).child(line.clone())
+                                let line_color = if line.starts_with("[stderr]")
+                                    || line.starts_with("[error]")
+                                    || line.starts_with("# error")
+                                {
+                                    tokens.status_rose
+                                } else if line.starts_with("$ ") {
+                                    tokens.accent_fg
+                                } else if line.starts_with("# ") {
+                                    tokens.text_muted
+                                } else {
+                                    tokens.text_secondary
+                                };
+                                div().text_color(line_color).child(line.clone())
                             }))
                     })
                     .when(active_session.is_none(), |body| {
@@ -440,11 +500,77 @@ pub fn render_inspector_drawer(
                                     .text_size(px(12.0))
                                     .text_color(tokens.text_muted)
                                     .child(
-                                        "Open a container shell, log stream, or host SSH terminal to inspect output here.",
+                                        "Click '+ Host Shell' or open a container shell / log stream to inspect output and run commands here.",
                                     ),
                             )
                     }),
             )
+            .when(is_interactive_shell, |col| {
+                let clear_target = active_clear_id.clone();
+                let ext_target = shell_ext_container.clone();
+                col.child(
+                    div()
+                        .id("drawer-terminal-input-bar")
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .bg(tokens.bg_shell)
+                        .border_t_1()
+                        .border_color(tokens.line_hairline)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.0))
+                                .text_color(tokens.accent_fg)
+                                .flex_shrink_0()
+                                .child(shell_prompt),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(terminal_cmd_input).id("drawer-terminal-input")),
+                        )
+                        .child(
+                            PaneButton::new(
+                                "drawer-terminal-run",
+                                if shell_busy { "Running..." } else { "Run" },
+                            )
+                            .primary()
+                            .compact_height()
+                            .disabled(shell_busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_terminal_submit(window, cx);
+                            })),
+                        )
+                        .when_some(clear_target, |row, cid| {
+                            row.child(
+                                PaneButton::new("drawer-terminal-clear", "Clear")
+                                    .secondary()
+                                    .compact_height()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.update(cx, |s, _| {
+                                            s.clear_session_lines(&cid);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            PaneButton::new("drawer-terminal-ext", "External")
+                                .secondary()
+                                .compact_height()
+                                .icon(IconName::ExternalLink)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_open_external_terminal(ext_target.clone(), cx);
+                                })),
+                        ),
+                )
+            })
         })
 }
 

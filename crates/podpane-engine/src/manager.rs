@@ -389,10 +389,11 @@ impl EngineManager {
         profile: &HostProfile,
         id: &ContainerId,
         force: bool,
+        depend: bool,
     ) -> Result<(), EngineError> {
         let id = id.clone();
         self.run_engine_op(profile, move |e| async move {
-            e.remove_container(&id, force, false).await
+            e.remove_container(&id, force, false, depend).await
         })
     }
 
@@ -701,9 +702,19 @@ impl EngineManager {
         profile: &HostProfile,
         command: &str,
     ) -> Result<ExecResult, EngineError> {
+        let timeout_secs = self.op_timeout_secs.max(15);
+        self.exec_host_command_with_timeout(profile, command, timeout_secs)
+    }
+
+    pub fn exec_host_command_with_timeout(
+        &self,
+        profile: &HostProfile,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<ExecResult, EngineError> {
         let profile = profile.clone();
         let cmd = command.to_string();
-        let timeout_secs = self.op_timeout_secs.max(3);
+        let timeout_secs = timeout_secs.max(3);
         self.runtime.block_on(async move {
             tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async move {
                 match &profile.transport {
@@ -778,6 +789,39 @@ impl EngineManager {
                 EngineError::Transport(format!("Command timed out after {timeout_secs}s"))
             })?
         })
+    }
+
+    pub fn exec_container_command(
+        &self,
+        profile: &HostProfile,
+        container_id: &str,
+        cwd: Option<&str>,
+        command: &str,
+    ) -> Result<(ExecResult, Option<String>), EngineError> {
+        let cmd = build_container_exec_shell_cmd(profile.runtime, container_id, cwd, command);
+        let mut res = self.exec_host_command_with_timeout(profile, &cmd, 60)?;
+        let next_cwd = extract_pwd_sentinel(&mut res.stdout);
+        Ok((res, next_cwd))
+    }
+
+    pub fn exec_host_shell_command(
+        &self,
+        profile: &HostProfile,
+        cwd: Option<&str>,
+        command: &str,
+    ) -> Result<(ExecResult, Option<String>), EngineError> {
+        let cmd = build_host_shell_cmd(cwd, command);
+        let mut res = self.exec_host_command_with_timeout(profile, &cmd, 60)?;
+        let next_cwd = extract_pwd_sentinel(&mut res.stdout);
+        Ok((res, next_cwd))
+    }
+
+    pub fn open_external_terminal(
+        &self,
+        profile: &HostProfile,
+        container_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        open_external_terminal_for_host(profile, container_id)
     }
 
     pub fn save_trusted_host_key(
@@ -1434,37 +1478,70 @@ impl EngineManager {
                             };
                             ctr.cpu_percent = computed_cpu.max(0.0);
                             ctr.memory_bytes = stat.sample.memory_bytes;
+                            ctr.net_rx_bytes = stat.sample.net_rx_bytes;
+                            ctr.net_tx_bytes = stat.sample.net_tx_bytes;
+                            ctr.pids = stat.sample.pids;
                         }
                     }
                 } else {
-                    let running_ids: Vec<ContainerId> = containers
+                    let has_running = containers
                         .iter()
-                        .filter(|c| matches!(c.state, ContainerState::Running))
-                        .take(16)
-                        .map(|c| c.id.clone())
-                        .collect();
-                    let stat_futs = running_ids.iter().map(|cid| {
-                        let eng = Arc::clone(&engine);
-                        let cid = cid.clone();
-                        async move {
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                eng.container_stats(&cid),
-                            )
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
+                        .any(|c| matches!(c.state, ContainerState::Running));
+                    let cli_stats = if has_running && matches!(ping.runtime, RuntimeKind::Docker) {
+                        self.probe_docker_cli_stats_async(&effective_profile).await
+                    } else {
+                        Vec::new()
+                    };
+
+                    if !cli_stats.is_empty() {
+                        for stat in cli_stats {
+                            ctr_net_rx_sum = ctr_net_rx_sum.saturating_add(stat.net_rx_bytes);
+                            ctr_net_tx_sum = ctr_net_tx_sum.saturating_add(stat.net_tx_bytes);
+                            if let Some(ctr) = containers.iter_mut().find(|c| {
+                                c.id.as_str() == stat.container_id
+                                    || c.id.as_str().starts_with(&stat.container_id)
+                                    || stat.container_id.starts_with(c.id.as_str())
+                            }) {
+                                ctr.cpu_percent = stat.cpu_percent;
+                                ctr.memory_bytes = stat.memory_bytes;
+                                ctr.net_rx_bytes = stat.net_rx_bytes;
+                                ctr.net_tx_bytes = stat.net_tx_bytes;
+                                ctr.pids = stat.pids;
+                            }
                         }
-                    });
-                    for sample in join_all(stat_futs).await.into_iter().flatten() {
-                        ctr_net_rx_sum = ctr_net_rx_sum.saturating_add(sample.net_rx_bytes);
-                        ctr_net_tx_sum = ctr_net_tx_sum.saturating_add(sample.net_tx_bytes);
-                        if let Some(ctr) = containers
-                            .iter_mut()
-                            .find(|c| c.id.as_str() == sample.container_id)
-                        {
-                            ctr.cpu_percent = sample.cpu_percent;
-                            ctr.memory_bytes = sample.memory_bytes;
+                    } else {
+                        let running_ids: Vec<ContainerId> = containers
+                            .iter()
+                            .filter(|c| matches!(c.state, ContainerState::Running))
+                            .take(64)
+                            .map(|c| c.id.clone())
+                            .collect();
+                        let stat_futs = running_ids.iter().map(|cid| {
+                            let eng = Arc::clone(&engine);
+                            let cid = cid.clone();
+                            async move {
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    eng.container_stats(&cid),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                            }
+                        });
+                        for sample in join_all(stat_futs).await.into_iter().flatten() {
+                            ctr_net_rx_sum = ctr_net_rx_sum.saturating_add(sample.net_rx_bytes);
+                            ctr_net_tx_sum = ctr_net_tx_sum.saturating_add(sample.net_tx_bytes);
+                            if let Some(ctr) = containers
+                                .iter_mut()
+                                .find(|c| c.id.as_str() == sample.container_id)
+                            {
+                                ctr.cpu_percent = sample.cpu_percent;
+                                ctr.memory_bytes = sample.memory_bytes;
+                                ctr.net_rx_bytes = sample.net_rx_bytes;
+                                ctr.net_tx_bytes = sample.net_tx_bytes;
+                                ctr.pids = sample.pids;
+                            }
                         }
                     }
                 }
@@ -1794,6 +1871,314 @@ impl EngineManager {
         let mut guard = self.cached_engines.lock().await;
         guard.insert(profile.id.clone(), Arc::clone(&engine));
         Ok(engine)
+    }
+
+    async fn probe_docker_cli_stats_async(&self, profile: &HostProfile) -> Vec<DockerCliStat> {
+        let supports_posix = match &profile.transport {
+            HostTransport::WslDistro { .. } | HostTransport::RemoteSsh { .. } => true,
+            #[cfg(unix)]
+            HostTransport::LocalUnixSocket { .. } => true,
+            _ => false,
+        };
+        if !supports_posix {
+            return Vec::new();
+        }
+        let script = r#"docker stats --no-stream --no-trunc --format "{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}\t{{.PIDs}}" 2>/dev/null"#;
+        let Ok(Ok(res)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.exec_posix_script_async(profile, script),
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        if res.exit_code != 0 && res.stdout.trim().is_empty() {
+            return Vec::new();
+        }
+        parse_docker_stats_tsv(&res.stdout)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockerCliStat {
+    pub container_id: String,
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub pids: u64,
+}
+
+pub fn parse_docker_stats_tsv(output: &str) -> Vec<DockerCliStat> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut parts = trimmed.split('\t');
+            let id = parts.next()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let cpu_raw = parts.next().unwrap_or("0%").trim();
+            let mem_raw = parts.next().unwrap_or("0B / 0B").trim();
+            let net_raw = parts.next().unwrap_or("0B / 0B").trim();
+            let pids_raw = parts.next().unwrap_or("0").trim();
+
+            let cpu_percent = cpu_raw
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(0.0)
+                .max(0.0);
+            let mem_used_str = mem_raw.split('/').next().unwrap_or("0B").trim();
+            let memory_bytes = parse_human_size_bytes(mem_used_str);
+            let mut net_parts = net_raw.split('/');
+            let net_rx_bytes = parse_human_size_bytes(net_parts.next().unwrap_or("0B").trim());
+            let net_tx_bytes = parse_human_size_bytes(net_parts.next().unwrap_or("0B").trim());
+            let pids = pids_raw.parse::<u64>().unwrap_or(0);
+
+            Some(DockerCliStat {
+                container_id: id.to_string(),
+                cpu_percent,
+                memory_bytes,
+                net_rx_bytes,
+                net_tx_bytes,
+                pids,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_human_size_bytes(raw: &str) -> u64 {
+    let clean = raw.trim();
+    if clean.is_empty() || clean == "--" || clean == "-" {
+        return 0;
+    }
+    let split_idx = clean
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(clean.len());
+    let num_part = clean[..split_idx].trim();
+    let unit_part = clean[split_idx..].trim().to_ascii_lowercase();
+    let Ok(val) = num_part.parse::<f64>() else {
+        return 0;
+    };
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let multiplier: f64 = match unit_part.as_str() {
+        "" | "b" => 1.0,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kb" | "k" => 1000.0,
+        "mb" | "m" => 1000.0 * 1000.0,
+        "gb" | "g" => 1000.0 * 1000.0 * 1000.0,
+        "tb" | "t" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
+        _ => 1.0,
+    };
+    (val * multiplier).round() as u64
+}
+
+const PODPANE_PWD_SENTINEL: &str = "__PODPANE_PWD__=";
+
+pub fn build_container_exec_shell_cmd(
+    runtime: RuntimeKind,
+    container_id: &str,
+    cwd: Option<&str>,
+    command: &str,
+) -> String {
+    let bin = match runtime {
+        RuntimeKind::Docker => "docker",
+        RuntimeKind::PodmanRootful | RuntimeKind::PodmanRootless => "podman",
+    };
+    let inner = build_host_shell_cmd(cwd, command);
+    format!(
+        "{bin} exec {} sh -c {}",
+        shell_escape(container_id),
+        shell_escape(&inner)
+    )
+}
+
+pub fn build_host_shell_cmd(cwd: Option<&str>, command: &str) -> String {
+    let clean_cmd = command.trim();
+    let prefix = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) if dir != "~" => format!("cd {} 2>/dev/null || true; ", shell_escape(dir)),
+        _ => String::new(),
+    };
+    format!(
+        "{prefix}{clean_cmd}; __ec=$?; printf '\\n{PODPANE_PWD_SENTINEL}%s\\n' \"$(pwd)\"; exit $__ec"
+    )
+}
+
+fn extract_pwd_sentinel(stdout: &mut String) -> Option<String> {
+    let mut found = None;
+    let mut kept = Vec::new();
+    for line in stdout.lines() {
+        let clean = line.trim_end_matches('\r');
+        if let Some(pwd) = clean.strip_prefix(PODPANE_PWD_SENTINEL) {
+            let trimmed = pwd.trim();
+            if !trimmed.is_empty() {
+                found = Some(trimmed.to_string());
+            }
+        } else {
+            kept.push(clean);
+        }
+    }
+    *stdout = kept.join("\n");
+    found
+}
+
+fn open_external_terminal_for_host(
+    profile: &HostProfile,
+    container_id: Option<&str>,
+) -> Result<(), EngineError> {
+    let rt_bin = match profile.runtime {
+        RuntimeKind::Docker => "docker",
+        RuntimeKind::PodmanRootful | RuntimeKind::PodmanRootless => "podman",
+    };
+    match &profile.transport {
+        HostTransport::WslDistro { distro_name, .. } => {
+            #[cfg(windows)]
+            {
+                let inner_args: Vec<String> = if let Some(cid) = container_id {
+                    let shell_cmd = format!(
+                        "{rt_bin} exec -it {} sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'",
+                        shell_escape(cid)
+                    );
+                    vec![
+                        "-d".to_string(),
+                        distro_name.clone(),
+                        "-e".to_string(),
+                        "sh".to_string(),
+                        "-c".to_string(),
+                        shell_cmd,
+                    ]
+                } else {
+                    vec!["-d".to_string(), distro_name.clone()]
+                };
+                if std::process::Command::new("wt.exe")
+                    .arg("new-tab")
+                    .arg("wsl.exe")
+                    .args(&inner_args)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", "wsl.exe"])
+                    .args(&inner_args)
+                    .spawn()
+                    .map_err(|e| {
+                        EngineError::Transport(format!("Failed to launch external terminal: {e}"))
+                    })?;
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (distro_name, container_id, rt_bin);
+                Err(EngineError::Transport(
+                    "WSL external terminal is only available on Windows".to_string(),
+                ))
+            }
+        }
+        HostTransport::RemoteSsh {
+            hostname,
+            port,
+            user,
+            identity_file,
+            ..
+        } => {
+            let mut ssh_args = vec![
+                "-t".to_string(),
+                "-p".to_string(),
+                port.to_string(),
+                format!("{user}@{hostname}"),
+            ];
+            if let Some(id_path) = identity_file {
+                let expanded = expand_tilde_path(&id_path.to_string_lossy());
+                ssh_args.splice(
+                    0..0,
+                    ["-i".to_string(), expanded.to_string_lossy().into_owned()],
+                );
+            }
+            if let Some(cid) = container_id {
+                ssh_args.push(format!(
+                    "{rt_bin} exec -it {} sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'",
+                    shell_escape(cid)
+                ));
+            }
+            #[cfg(windows)]
+            {
+                if std::process::Command::new("wt.exe")
+                    .arg("new-tab")
+                    .arg("ssh")
+                    .args(&ssh_args)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", "ssh"])
+                    .args(&ssh_args)
+                    .spawn()
+                    .map_err(|e| {
+                        EngineError::Transport(format!("Failed to launch SSH terminal: {e}"))
+                    })?;
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let full_cmd = format!("ssh {}", ssh_args.join(" "));
+                let apple = format!(
+                    "tell application \"Terminal\" to do script \"{}\"",
+                    full_cmd.replace('"', "\\\"")
+                );
+                std::process::Command::new("osascript")
+                    .args(["-e", &apple])
+                    .spawn()
+                    .map_err(|e| {
+                        EngineError::Transport(format!("Failed to launch Terminal.app: {e}"))
+                    })?;
+                Ok(())
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                for term in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
+                    let ok = if term == "gnome-terminal" {
+                        std::process::Command::new(term)
+                            .arg("--")
+                            .arg("ssh")
+                            .args(&ssh_args)
+                            .spawn()
+                            .is_ok()
+                    } else {
+                        std::process::Command::new(term)
+                            .arg("-e")
+                            .arg("ssh")
+                            .args(&ssh_args)
+                            .spawn()
+                            .is_ok()
+                    };
+                    if ok {
+                        return Ok(());
+                    }
+                }
+                Err(EngineError::Transport(format!(
+                    "No desktop terminal found; run manually: ssh {}",
+                    ssh_args.join(" ")
+                )))
+            }
+        }
+        #[allow(unreachable_patterns)]
+        _ => Err(EngineError::Transport(
+            "External terminal launch is available for WSL2 and SSH hosts; use inline commands for local sockets".to_string(),
+        )),
     }
 }
 
