@@ -4,16 +4,17 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, Window, px, size};
 use podpane_core::model::{
-    ContainerId, ContainerState, ContainerSummary, HostId, HostProfile, HostTransport, ImageId,
-    ImageSummary, NetworkDriver, NetworkId, NetworkSummary, PodId, PodSummary, QuadletKind,
-    QuadletUnit, RuntimeKind, SystemdScope, VolumeSummary,
+    ContainerId, ContainerState, ContainerSummary, DiskUsageCategory, EngineEvent, EventSeverity,
+    HostId, HostProfile, HostTransport, ImageId, ImageSummary, NetworkDriver, NetworkId,
+    NetworkSummary, PodId, PodSummary, PortBinding, ProcessEntry, QuadletKind, QuadletUnit,
+    RuntimeKind, SystemdScope, VolumeSummary,
 };
 use podpane_core::safety::WriteLockMode;
 use podpane_core::theme::PodpaneTheme;
-use podpane_engine::{SessionKey, SessionKind};
+use podpane_engine::{SessionKey, SessionKind, TopologyMode};
 use podpane_ui::state::{
-    ActiveOverlay, AppRoute, ContainerSortField, ContainerViewMode, DeploySubTab, PodsSubTab,
-    SettingsTab,
+    ActiveOverlay, AppRoute, ContainerSortField, ContainerViewMode, DeploySubTab, MonitoringSubTab,
+    PodsSubTab, SettingsTab, StackFileItem, StackFolderItem, StackSourceKind,
 };
 use podpane_ui::theme::PodpaneThemeExt;
 use podpane_ui::{AppRoot, apply_theme, bind_default_keys};
@@ -476,6 +477,248 @@ fn pods_view_shows_honest_empty_state_on_docker_and_full_tabs_on_podman(cx: &mut
             root.read(cx).state().read(cx).deploy_sub_tab,
             DeploySubTab::PodKube
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn deploy_hub_7_tabs_clone_git_and_from_cli(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.write_lock = WriteLockMode::UnlockedSession;
+                s.stack_folders.push(StackFolderItem {
+                    name: "web-stack".to_string(),
+                    directory: "/srv/stacks/web-stack".to_string(),
+                    branch: Some("main".to_string()),
+                    source_kind: StackSourceKind::LocalFolder,
+                    running: true,
+                    files: vec![
+                        StackFileItem {
+                            path: "docker-compose.yml".to_string(),
+                            size_bytes: 32,
+                            content: "services:\n  api:\n    image: nginx\n".to_string(),
+                            is_binary: false,
+                            modified: false,
+                        },
+                        StackFileItem {
+                            path: "README.md".to_string(),
+                            size_bytes: 16,
+                            content: "# web-stack\n".to_string(),
+                            is_binary: false,
+                            modified: false,
+                        },
+                    ],
+                });
+                s.selected_stack_folder = Some("web-stack".to_string());
+                s.selected_stack_file = Some("README.md".to_string());
+            });
+        });
+
+        window.render_frame(cx);
+        window.click("nav-deploy", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).deploy_sub_tab,
+            DeploySubTab::Compose
+        );
+
+        window.click("stack-readme-toggle", cx);
+        assert!(root.read(cx).state().read(cx).stack_readme_raw_mode);
+
+        window.click("deploy-entry-clone-git", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::CloneGitRepo
+        );
+        window.click("clone-git-submit", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
+        assert_eq!(root.read(cx).state().read(cx).stack_folders.len(), 2);
+
+        window.click("deploy-tab-container", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).deploy_sub_tab,
+            DeploySubTab::ContainerBuilder
+        );
+        window.click("deploy-tab-zip", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).deploy_sub_tab,
+            DeploySubTab::BuildZip
+        );
+        window.click("zip-runtime-caddy", cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .zip_dockerfile_preview
+                .contains("caddy:2-alpine")
+        );
+
+        window.click("deploy-tab-cli", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).deploy_sub_tab,
+            DeploySubTab::FromCli
+        );
+        window.click("cli-preset-redis", cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .cli_import_compose_preview
+                .contains("redis:7-alpine")
+        );
+
+        window.click("deploy-tab-secrets", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).deploy_sub_tab,
+            DeploySubTab::Secrets
+        );
+        window.click("secret-create-sample", cx);
+        assert_eq!(root.read(cx).state().read(cx).host_secrets.len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn monitoring_tabs_and_dry_run_prune_modal(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.write_lock = WriteLockMode::UnlockedSession;
+                let mut dangling = ImageSummary::new(
+                    ImageId("img-1".to_string()),
+                    "<none>",
+                    "<none>",
+                    120_000_000,
+                );
+                dangling.dangling = true;
+                s.images.push(dangling);
+                s.storage_breakdown.categories.push(DiskUsageCategory {
+                    label: "Images".to_string(),
+                    total_count: 1,
+                    active_count: 0,
+                    size_bytes: 120_000_000,
+                    reclaimable_bytes: 120_000_000,
+                });
+                s.top_processes.push(ProcessEntry {
+                    container_name: "api".to_string(),
+                    pid: "42".to_string(),
+                    user: "1000".to_string(),
+                    cpu: "2.0%".to_string(),
+                    memory: "64 MB".to_string(),
+                    command: "podpane-api".to_string(),
+                });
+                s.engine_events.push(EngineEvent {
+                    timestamp_unix: 100,
+                    resource_type: "container".to_string(),
+                    action: "start".to_string(),
+                    actor_name: "api".to_string(),
+                    actor_id: "c1".to_string(),
+                    severity: EventSeverity::Info,
+                });
+            });
+        });
+
+        window.render_frame(cx);
+        window.click("nav-monitoring", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).monitoring_sub_tab,
+            MonitoringSubTab::Workloads
+        );
+
+        window.click("mon-tab-processes", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).monitoring_sub_tab,
+            MonitoringSubTab::Processes
+        );
+
+        window.click("mon-tab-events", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).monitoring_sub_tab,
+            MonitoringSubTab::Events
+        );
+        window.click("evt-filter-network", cx);
+        assert_eq!(root.read(cx).state().read(cx).event_type_filter, "network");
+
+        window.click("mon-tab-storage", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).monitoring_sub_tab,
+            MonitoringSubTab::StoragePrune
+        );
+        window.click("mon-open-prune-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::DryRunPrune
+        );
+        window.click("prune-confirm-execute", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
+        assert!(root.read(cx).state().read(cx).images.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn topology_modes_zoom_and_node_highlight(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                let mut api = ContainerSummary::new(
+                    ContainerId::new("c1"),
+                    "api-gateway",
+                    "ghcr.io/podpane/api:1.4.2",
+                    ContainerState::Running,
+                );
+                api.ports.push(PortBinding::new(8080, 8080, "tcp"));
+                s.containers.push(api);
+                s.pods.push(PodSummary::new(
+                    PodId("p1".to_string()),
+                    "web-pod",
+                    "Running",
+                ));
+                s.quadlets.push(QuadletUnit::new(
+                    "api.container",
+                    QuadletKind::Container,
+                    "api.service",
+                    SystemdScope::UserRootless,
+                ));
+            });
+        });
+
+        window.render_frame(cx);
+        window.click("nav-topology", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).topology_mode,
+            TopologyMode::Compose
+        );
+
+        window.click("topo-zoom-in", cx);
+        assert!((root.read(cx).state().read(cx).topology_zoom - 1.25).abs() < 0.01);
+
+        window.click("topo-mode-pod", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).topology_mode,
+            TopologyMode::Pod
+        );
+
+        window.click("topo-mode-quadlet", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).topology_mode,
+            TopologyMode::Quadlet
+        );
+
+        window.click("topo-zoom-reset", cx);
+        assert!((root.read(cx).state().read(cx).topology_zoom - 1.0).abs() < 0.01);
     })
     .unwrap();
 }

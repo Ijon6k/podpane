@@ -15,7 +15,8 @@ use podpane_core::safety::WriteLockMode;
 use crate::components::{PaneButton, WriteLockPill};
 use crate::features::{
     containers::render_containers, deploy::render_deploy, home::render_home, images::render_images,
-    networks::render_networks, placeholder::render_route_placeholder, pods::render_pods,
+    monitoring::render_monitoring, networks::render_networks,
+    placeholder::render_route_placeholder, pods::render_pods, topology::render_topology,
     volumes::render_volumes,
 };
 use crate::overlays::{OverlayInputs, render_active_overlay};
@@ -42,6 +43,9 @@ pub struct AppRoot {
     pub network_gateway_input: Entity<InputState>,
     pub pod_name_input: Entity<InputState>,
     pub pod_port_input: Entity<InputState>,
+    pub git_url_input: Entity<InputState>,
+    pub git_branch_input: Entity<InputState>,
+    pub git_target_dir_input: Entity<InputState>,
 }
 
 impl std::fmt::Debug for AppRoot {
@@ -80,6 +84,11 @@ impl AppRoot {
         let pod_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("web-pod"));
         let pod_port_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1:8080:8080"));
+        let git_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/org/repo.git"));
+        let git_branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("main"));
+        let git_target_dir_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/srv/stacks/repo"));
 
         Self {
             state,
@@ -98,6 +107,9 @@ impl AppRoot {
             network_gateway_input,
             pod_name_input,
             pod_port_input,
+            git_url_input,
+            git_branch_input,
+            git_target_dir_input,
         }
     }
 
@@ -130,6 +142,8 @@ impl Render for AppRoot {
             AppRoute::Images => render_images(&state_snapshot, cx),
             AppRoute::Volumes => render_volumes(&state_snapshot, cx),
             AppRoute::Networks => render_networks(&state_snapshot, cx),
+            AppRoute::Monitoring => render_monitoring(&state_snapshot, cx),
+            AppRoute::Topology => render_topology(&state_snapshot, cx),
             other => render_route_placeholder(other, &state_snapshot, cx),
         };
 
@@ -152,6 +166,9 @@ impl Render for AppRoot {
             network_gateway_input: self.network_gateway_input.clone(),
             pod_name_input: self.pod_name_input.clone(),
             pod_port_input: self.pod_port_input.clone(),
+            git_url_input: self.git_url_input.clone(),
+            git_branch_input: self.git_branch_input.clone(),
+            git_target_dir_input: self.git_target_dir_input.clone(),
         };
         let overlay = render_active_overlay(&state_snapshot, &overlay_inputs, cx);
 

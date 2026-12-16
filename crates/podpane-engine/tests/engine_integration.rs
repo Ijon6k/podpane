@@ -7,18 +7,25 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use podpane_core::model::{
-    ContainerId, ContainerState, HostId, ImageId, NetworkId, PodId, RuntimeKind, SystemdScope,
-    WritableDiffKind,
+    ContainerId, ContainerState, ContainerSummary, HostId, HostStatus, HostTelemetry, ImageId,
+    ImageSummary, LingerStatus, NetworkDriver, NetworkId, NetworkSummary, PodId, PodSummary,
+    PortBinding, QuadletKind, QuadletUnit, RuntimeKind, SystemdActiveState, SystemdScope,
+    VolumeSummary, WritableDiffKind,
 };
-use podpane_core::safety::WriteLockMode;
+use podpane_core::safety::{WriteLockGuard, WriteLockMode};
 use podpane_engine::ssh::known_hosts::{
     HostKeyStatus, trust_and_save_host_key, verify_known_hosts_file, verify_known_hosts_str,
 };
 use podpane_engine::{
-    ContainerEngine, CreateNetworkSpec, CreatePodSpec, EngineError, EnvEntry, GuardedEngine,
-    HttpEngineClient, LogOptions, PodAction, PodmanEngine, SessionKey, SessionKind,
-    SessionMultiplexer, SystemdAction, build_journalctl_command, build_save_quadlet_path,
-    build_systemctl_command, diagnose_error, reconstruct_run_command, ssh_port_forward_command,
+    ComposeAction, ContainerEngine, CreateNetworkSpec, CreatePodSpec, EngineError, EnvEntry,
+    FileEditability, GuardedEngine, HostSnapshot, HttpEngineClient, LogOptions,
+    MAX_EDITABLE_FILE_BYTES, PodAction, PodmanEngine, PruneFilterOptions, SessionKey, SessionKind,
+    SessionMultiplexer, StaticRuntime, StaticSiteSpec, SystemdAction, TopologyColumn, TopologyMode,
+    build_compose_command, build_git_clone_command, build_git_pull_rebuild_command,
+    build_journalctl_command, build_save_quadlet_path, build_systemctl_command,
+    build_topology_graph, calculate_dry_run_prune, check_stack_file_editable, diagnose_error,
+    generate_static_dockerfile, reconstruct_run_command, ssh_port_forward_command,
+    validate_zip_entry_path,
 };
 use podpane_platform::wsl::WslProbeResult;
 use sha1::Sha1;
@@ -745,4 +752,232 @@ async fn phase5_podman_pods_kube_and_systemd_safe_mode() {
     assert_eq!(jnl, "journalctl -u 'web.service' -n 200 -f -o short-iso");
 
     let _ = shutdown.send(());
+}
+
+#[test]
+fn phase6_zip_security_file_policy_prune_and_topology() {
+    assert_eq!(
+        validate_zip_entry_path("dist/assets/app.js").unwrap(),
+        "dist/assets/app.js"
+    );
+    assert!(validate_zip_entry_path("../../etc/passwd").is_err());
+    assert!(validate_zip_entry_path("/etc/shadow").is_err());
+    assert!(validate_zip_entry_path("C:\\Windows\\system32\\cmd.exe").is_err());
+
+    let nginx_df = generate_static_dockerfile(&StaticSiteSpec::default());
+    assert!(nginx_df.contains("FROM nginx:1.27-alpine"));
+    assert!(nginx_df.contains("try_files $uri $uri/ /index.html;"));
+
+    let caddy_df = generate_static_dockerfile(&StaticSiteSpec {
+        runtime: StaticRuntime::CaddyAlpine,
+        app_port: 80,
+        spa_fallback: false,
+        gzip_enabled: false,
+    });
+    assert!(caddy_df.contains("FROM caddy:2-alpine"));
+    assert!(caddy_df.contains("EXPOSE 80"));
+
+    assert_eq!(
+        check_stack_file_editable(b"services:\n  api:\n"),
+        FileEditability::Editable
+    );
+    let oversized = vec![b'a'; MAX_EDITABLE_FILE_BYTES + 1];
+    assert!(matches!(
+        check_stack_file_editable(&oversized),
+        FileEditability::TooLarge { .. }
+    ));
+    assert_eq!(
+        check_stack_file_editable(b"ELF\0binary"),
+        FileEditability::BinaryOrInvalidUtf8
+    );
+
+    let locked = WriteLockGuard::new(WriteLockMode::ReadOnly);
+    assert!(matches!(
+        build_compose_command(
+            locked,
+            "prod-01",
+            RuntimeKind::Docker,
+            "/srv/web",
+            "web-stack",
+            ComposeAction::Up,
+        ),
+        Err(EngineError::WriteLocked { .. })
+    ));
+    assert!(
+        build_compose_command(
+            locked,
+            "prod-01",
+            RuntimeKind::Docker,
+            "/srv/web",
+            "web-stack",
+            ComposeAction::Ps,
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        build_git_clone_command(
+            locked,
+            "prod-01",
+            "https://github.com/podpane/stack.git",
+            Some("main"),
+            "/srv/stack",
+        ),
+        Err(EngineError::WriteLocked { .. })
+    ));
+
+    let unlocked = WriteLockGuard::new(WriteLockMode::UnlockedSession);
+    let up_cmd = build_compose_command(
+        unlocked,
+        "prod-01",
+        RuntimeKind::PodmanRootless,
+        "/srv/web's",
+        "web_stack",
+        ComposeAction::Up,
+    )
+    .unwrap();
+    assert!(up_cmd.contains("podman compose"));
+    assert!(up_cmd.contains("up -d --remove-orphans"));
+
+    let clone_cmd = build_git_clone_command(
+        unlocked,
+        "prod-01",
+        "https://github.com/podpane/stack.git",
+        Some("main"),
+        "/srv/stack",
+    )
+    .unwrap();
+    assert!(clone_cmd.contains("git clone --branch 'main' --single-branch"));
+    assert!(
+        build_git_clone_command(unlocked, "prod-01", "file:///etc/passwd", None, "/tmp/x").is_err()
+    );
+
+    let rebuild_cmd = build_git_pull_rebuild_command(
+        unlocked,
+        "prod-01",
+        RuntimeKind::Docker,
+        "/srv/stack",
+        Some("main"),
+        "web_stack",
+    )
+    .unwrap();
+    assert!(rebuild_cmd.contains("git pull --ff-only origin 'main'"));
+    assert!(rebuild_cmd.contains("docker compose -p 'web_stack' up -d --build"));
+
+    let mut api = ContainerSummary::new(
+        ContainerId::new("c1"),
+        "api",
+        "ghcr.io/podpane/api:1.4.2",
+        ContainerState::Running,
+    );
+    api.stack = Some("web-stack".to_string());
+    api.ports.push(PortBinding::new(8080, 8080, "tcp"));
+
+    let stopped = ContainerSummary::new(
+        ContainerId::new("c2"),
+        "migrator",
+        "alpine:latest",
+        ContainerState::Exited {
+            exit_code: 0,
+            oom_killed: false,
+        },
+    );
+
+    let mut dangling =
+        ImageSummary::new(ImageId("img1".to_string()), "<none>", "<none>", 150_000_000);
+    dangling.dangling = true;
+
+    let mut unused_vol = VolumeSummary::new("orphan_data", "local", "/var/lib/volumes/orphan_data");
+    unused_vol.size_bytes = Some(40_000_000);
+
+    let mut used_vol = VolumeSummary::new("db_data", "local", "/var/lib/volumes/db_data");
+    used_vol.attached_to = vec!["api".to_string()];
+
+    let mut net = NetworkSummary::new(
+        NetworkId("net1".to_string()),
+        "web_net",
+        NetworkDriver::Bridge,
+    );
+    net.attached.push(podpane_core::model::AttachedEndpoint {
+        container_id: "c1".to_string(),
+        container_name: "api".to_string(),
+        ipv4_address: Some("172.18.0.2".to_string()),
+        ipv6_address: None,
+        mac_address: None,
+    });
+
+    let mut pod = PodSummary::new(PodId("pod1".to_string()), "web-pod", "Running");
+    pod.ports = vec!["127.0.0.1:8080:8080".to_string()];
+    pod.container_count = 2;
+
+    let mut q1 = QuadletUnit::new(
+        "api.container",
+        QuadletKind::Container,
+        "api.service",
+        SystemdScope::UserRootless,
+    );
+    q1.active_state = SystemdActiveState::ActiveRunning;
+    let q2 = QuadletUnit::new(
+        "web.network",
+        QuadletKind::Network,
+        "web-network.service",
+        SystemdScope::UserRootless,
+    );
+
+    let snapshot = HostSnapshot {
+        host_id: HostId::new("h1"),
+        status: HostStatus::Connected { rtt_ms: Some(1) },
+        runtime: RuntimeKind::PodmanRootless,
+        runtime_version: Some("Podman 5.3".to_string()),
+        containers: vec![api, stopped],
+        images: vec![dangling],
+        volumes: vec![unused_vol, used_vol],
+        networks: vec![net],
+        pods: vec![pod],
+        quadlets: vec![q1, q2],
+        linger_status: LingerStatus::Enabled,
+        telemetry: HostTelemetry::default(),
+        diagnostic: None,
+    };
+
+    let plan = calculate_dry_run_prune(
+        &snapshot,
+        PruneFilterOptions {
+            dangling_images: true,
+            unused_images: false,
+            stopped_containers: true,
+            unused_volumes: true,
+            build_cache_bytes: 10_000_000,
+        },
+    );
+    assert_eq!(plan.reclaimable_bytes, 200_000_000);
+    assert_eq!(plan.target_images, vec!["<none>:<none>"]);
+    assert_eq!(plan.target_containers, vec!["migrator"]);
+    assert_eq!(plan.target_volumes, vec!["orphan_data"]);
+
+    for mode in [
+        TopologyMode::Compose,
+        TopologyMode::Pod,
+        TopologyMode::Quadlet,
+    ] {
+        let graph = build_topology_graph(mode, &snapshot);
+        assert!(!graph.nodes.is_empty());
+        assert!(!graph.edges.is_empty());
+        for col in [
+            TopologyColumn::Entry,
+            TopologyColumn::Compute,
+            TopologyColumn::Infra,
+        ] {
+            let mut col_nodes: Vec<_> = graph.nodes.iter().filter(|n| n.column == col).collect();
+            col_nodes.sort_by(|a, b| a.y.total_cmp(&b.y));
+            for pair in col_nodes.windows(2) {
+                assert!(pair[0].y + pair[0].height <= pair[1].y);
+            }
+        }
+    }
+
+    let compose_graph = build_topology_graph(TopologyMode::Compose, &snapshot);
+    let connected = compose_graph.connected_node_ids("svc:api");
+    assert!(connected.contains("ingress:api"));
+    assert!(connected.contains("net:web_net"));
+    assert!(connected.contains("vol:db_data"));
 }
