@@ -429,6 +429,7 @@ pub enum ActiveOverlay {
     ImportThemeJson,
     CrashReport,
     KeyboardShortcuts,
+    ThirdPartyLicenses,
 }
 
 #[derive(Debug, Clone)]
@@ -2058,11 +2059,15 @@ impl AppState {
     }
 
     pub fn dismiss_crash_report(&mut self) {
-        if let Some(paths) = &self.app_paths {
-            let _ = paths.clear_unread_crash();
-        }
         self.pending_crash = None;
         self.active_overlay = ActiveOverlay::None;
+        if let Some(paths) = &self.app_paths
+            && let Err(err) = paths.clear_unread_crash()
+        {
+            self.status_notice = Some(format!(
+                "Crash report dismissed, but could not clear marker: {err}"
+            ));
+        }
     }
 
     pub fn validate_theme_import_draft(&mut self, raw: &str) {
@@ -2106,15 +2111,21 @@ impl AppState {
         } else {
             self.settings.engines.registries.push(entry);
         }
+        let mut keyring_warning = None;
         if !secret.is_empty() {
             let store = NativeKeyringStore::new();
             let account = registry_token_account(clean_host);
-            let _ = store.set_secret(&account, secret);
+            if let Err(err) = store.set_secret(&account, secret) {
+                keyring_warning = Some(err.to_string());
+            }
         }
         self.persist_settings();
-        self.status_notice = Some(format!(
-            "Saved registry {clean_host} (credentials stored in OS Keyring)"
-        ));
+        self.status_notice = Some(match keyring_warning {
+            Some(err) => format!(
+                "Saved registry {clean_host}, but OS Keyring is unavailable ({err}); secret was not written to disk"
+            ),
+            None => format!("Saved registry {clean_host} (credentials stored in OS Keyring)"),
+        });
     }
 
     pub fn remove_registry_entry(&mut self, id: &str) {

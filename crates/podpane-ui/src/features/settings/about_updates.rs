@@ -1,10 +1,10 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
 use podpane_core::settings::ReleaseChannel;
-use podpane_platform::launcher;
 
 use crate::components::{BadgeTone, PaneButton, SectionCard, StatusBadge};
 use crate::icons::lucide_icon;
+use crate::overlays::{open_url_or_copy, reveal_dir_or_copy};
 use crate::state::{ActiveOverlay, AppState};
 use crate::theme::PodpaneThemeExt;
 
@@ -157,13 +157,12 @@ pub fn render_about_updates(
                                         .secondary()
                                         .compact_height()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = launcher::open_external_url(
+                                            open_url_or_copy(
                                                 "https://github.com/podpane/podpane/issues/new",
+                                                "Opened GitHub issue page",
+                                                &this.state,
+                                                cx,
                                             );
-                                            this.state.update(cx, |s, _| {
-                                                s.status_notice =
-                                                    Some("Opened GitHub issue page".to_string());
-                                            });
                                             cx.notify();
                                         })),
                                 )
@@ -173,13 +172,12 @@ pub fn render_about_updates(
                                         .compact_height()
                                         .icon(IconName::ExternalLink)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = launcher::open_external_url(
+                                            open_url_or_copy(
                                                 "https://github.com/podpane/podpane",
+                                                "Opened Podpane repository",
+                                                &this.state,
+                                                cx,
                                             );
-                                            this.state.update(cx, |s, _| {
-                                                s.status_notice =
-                                                    Some("Opened Podpane repository".to_string());
-                                            });
                                             cx.notify();
                                         })),
                                 ),
@@ -217,8 +215,26 @@ pub fn render_about_updates(
                                 .compact_height()
                                 .icon(IconName::FolderOpen)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(paths) = &this.state.read(cx).app_paths {
-                                        let _ = launcher::reveal_directory(&paths.logs_dir);
+                                    let logs_dir = this
+                                        .state
+                                        .read(cx)
+                                        .app_paths
+                                        .as_ref()
+                                        .map(|p| p.logs_dir.clone());
+                                    if let Some(dir) = logs_dir {
+                                        reveal_dir_or_copy(
+                                            &dir,
+                                            "Opened local logs folder",
+                                            &this.state,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.state.update(cx, |s, _| {
+                                            s.status_notice = Some(
+                                                "Unable to locate logs directory on this platform"
+                                                    .to_string(),
+                                            );
+                                        });
                                     }
                                     cx.notify();
                                 })),
@@ -229,8 +245,26 @@ pub fn render_about_updates(
                                 .compact_height()
                                 .icon(IconName::FolderOpen)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(paths) = &this.state.read(cx).app_paths {
-                                        let _ = launcher::reveal_directory(&paths.config_dir);
+                                    let config_dir = this
+                                        .state
+                                        .read(cx)
+                                        .app_paths
+                                        .as_ref()
+                                        .map(|p| p.config_dir.clone());
+                                    if let Some(dir) = config_dir {
+                                        reveal_dir_or_copy(
+                                            &dir,
+                                            "Opened local config folder",
+                                            &this.state,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.state.update(cx, |s, _| {
+                                            s.status_notice = Some(
+                                                "Unable to locate config directory on this platform"
+                                                    .to_string(),
+                                            );
+                                        });
                                     }
                                     cx.notify();
                                 })),
@@ -242,6 +276,17 @@ pub fn render_about_updates(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |s, _| {
                                         s.active_overlay = ActiveOverlay::KeyboardShortcuts;
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            PaneButton::new("settings-licenses-btn", "Third-Party Licenses")
+                                .secondary()
+                                .compact_height()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, _| {
+                                        s.active_overlay = ActiveOverlay::ThirdPartyLicenses;
                                     });
                                     cx.notify();
                                 })),

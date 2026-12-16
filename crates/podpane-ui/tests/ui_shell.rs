@@ -790,6 +790,21 @@ fn settings_all_6_subpages_and_theme_json_import_validation(cx: &mut TestAppCont
             cx.podpane_theme().theme.backdrop.style,
             BackdropStyle::Islands
         );
+        assert!(root.read(cx).state().read(cx).status_notice.is_some());
+        window.click("dismiss-status-notice", cx);
+        assert!(root.read(cx).state().read(cx).status_notice.is_none());
+
+        window.click("settings-nav-about", cx);
+        window.click("settings-licenses-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::ThirdPartyLicenses
+        );
+        window.click("licenses-done-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
     })
     .unwrap();
 }

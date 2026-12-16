@@ -12,17 +12,21 @@ pub mod engine_error;
 pub mod host_key_trust;
 pub mod host_switcher;
 pub mod import_theme;
+pub mod licenses;
 pub mod port_popover;
 pub mod pull_image;
 pub mod safe_mode;
 pub mod shortcuts;
 pub mod volume_backup;
 
+use std::path::Path;
+
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div,
+    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, div,
 };
+use podpane_platform::launcher;
 
 use crate::state::{ActiveOverlay, AppState};
 use crate::theme::PodpaneThemeExt;
@@ -98,6 +102,7 @@ pub fn render_active_overlay(
         }
         ActiveOverlay::CrashReport => crash_report::render_crash_report_modal(state, cx),
         ActiveOverlay::KeyboardShortcuts => shortcuts::render_shortcuts_modal(state, cx),
+        ActiveOverlay::ThirdPartyLicenses => licenses::render_licenses_modal(state, cx),
     };
 
     Some(
@@ -123,4 +128,51 @@ pub(crate) fn overlay_card_shell(cx: &App, width: gpui_kit::Pixels) -> gpui_kit:
         .overflow_hidden()
         .flex()
         .flex_col()
+}
+
+pub(crate) fn open_url_or_copy(
+    url: &str,
+    ok_message: &str,
+    state: &Entity<AppState>,
+    cx: &mut App,
+) {
+    match launcher::open_external_url(url) {
+        Ok(()) => {
+            state.update(cx, |s, _| {
+                s.status_notice = Some(ok_message.to_string());
+            });
+        }
+        Err(err) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
+            state.update(cx, |s, _| {
+                s.status_notice = Some(format!(
+                    "Could not open browser ({err}); URL copied to clipboard"
+                ));
+            });
+        }
+    }
+}
+
+pub(crate) fn reveal_dir_or_copy(
+    dir: &Path,
+    ok_message: &str,
+    state: &Entity<AppState>,
+    cx: &mut App,
+) {
+    let _ = std::fs::create_dir_all(dir);
+    match launcher::reveal_directory(dir) {
+        Ok(()) => {
+            state.update(cx, |s, _| {
+                s.status_notice = Some(ok_message.to_string());
+            });
+        }
+        Err(err) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(dir.display().to_string()));
+            state.update(cx, |s, _| {
+                s.status_notice = Some(format!(
+                    "Could not open folder ({err}); path copied to clipboard"
+                ));
+            });
+        }
+    }
 }
