@@ -202,6 +202,38 @@ impl PodpaneTheme {
         }
     }
 
+    pub fn default_accent() -> HexColor {
+        HexColor("#5E6AD2".to_string())
+    }
+
+    pub fn preset_accents() -> [(&'static str, &'static str); 5] {
+        [
+            ("Indigo", "#5E6AD2"),
+            ("Teal", "#14B8A6"),
+            ("Rose", "#EC4899"),
+            ("Amber", "#D97706"),
+            ("Emerald", "#10B981"),
+        ]
+    }
+
+    pub fn preset_gradient_pairs() -> [(&'static str, &'static str, &'static str); 3] {
+        [
+            ("Teal Indigo", "#10282E", "#241936"),
+            ("Midnight Slate", "#0F172A", "#1E1B4B"),
+            ("Obsidian Pine", "#0D1B1E", "#192A26"),
+        ]
+    }
+
+    pub fn sample_valid_custom_json() -> String {
+        let mut preset = Self::islands_frosted();
+        preset.accent = HexColor("#EC4899".to_string());
+        preset.to_json_pretty().unwrap_or_default()
+    }
+
+    pub fn sample_invalid_noise_json() -> &'static str {
+        r##"{"name":"Bad Noise","base":"dark","density":"default","backdrop":{"style":"flat","color_a":"#0A0B0D","color_b":"#111215","brightness":0.3,"noise":0.5},"accent":"#5E6AD2"}"##
+    }
+
     pub fn from_json_str(json: &str) -> Result<Self, CoreError> {
         let theme: Self =
             serde_json::from_str(json).map_err(|err| CoreError::InvalidTheme(err.to_string()))?;

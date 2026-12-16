@@ -6,6 +6,7 @@ pub mod error;
 pub mod model;
 pub mod quadlet;
 pub mod safety;
+pub mod settings;
 pub mod theme;
 
 pub use error::CoreError;

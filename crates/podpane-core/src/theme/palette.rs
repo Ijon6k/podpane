@@ -11,6 +11,7 @@ pub struct ResolvedPalette {
     pub bg_selected: String,
     pub line_hairline: String,
     pub line_strong: String,
+    pub overlay_scrim: String,
     pub text_primary: String,
     pub text_secondary: String,
     pub text_muted: String,
@@ -55,9 +56,10 @@ impl PodpaneTheme {
                     bg_selected: if is_smoked { "#FFFFFF13" } else { "#FFFFFF11" }.to_string(),
                     line_hairline: if is_smoked { "#FFFFFF14" } else { "#FFFFFF11" }.to_string(),
                     line_strong: if is_smoked { "#FFFFFF24" } else { "#FFFFFF1F" }.to_string(),
+                    overlay_scrim: "#0000007A".to_string(),
                     text_primary: if is_smoked { "#ECEEF2" } else { "#E8EAEE" }.to_string(),
                     text_secondary: if is_smoked { "#9CA0AA" } else { "#9BA1AD" }.to_string(),
-                    text_muted: if is_smoked { "#636873" } else { "#646A76" }.to_string(),
+                    text_muted: "#828998".to_string(),
                     text_on_accent: "#FFFFFF".to_string(),
                     accent_default: accent.as_str().to_string(),
                     accent_fg,
@@ -88,9 +90,10 @@ impl PodpaneTheme {
                 bg_selected: "#0000000F".to_string(),
                 line_hairline: "#00000014".to_string(),
                 line_strong: "#00000024".to_string(),
+                overlay_scrim: "#0000004D".to_string(),
                 text_primary: "#15171C".to_string(),
                 text_secondary: "#525866".to_string(),
-                text_muted: "#8B919C".to_string(),
+                text_muted: "#5F6673".to_string(),
                 text_on_accent: "#FFFFFF".to_string(),
                 accent_default: accent.as_str().to_string(),
                 accent_fg,
@@ -132,6 +135,29 @@ fn darken_hex(color: &HexColor, factor: f32) -> String {
     format!("#{:02X}{:02X}{:02X}", mix(r), mix(g), mix(b))
 }
 
+fn relative_luminance(hex: &str) -> f64 {
+    let trimmed = hex.trim_start_matches('#');
+    if trimmed.len() < 6 {
+        return 0.0;
+    }
+    let parse_chan = |range: std::ops::Range<usize>| -> f64 {
+        let v = u8::from_str_radix(&trimmed[range], 16).unwrap_or(0) as f64 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * parse_chan(0..2) + 0.7152 * parse_chan(2..4) + 0.0722 * parse_chan(4..6)
+}
+
+pub fn contrast_ratio_hex(fg_hex: &str, bg_hex: &str) -> f64 {
+    let l1 = relative_luminance(fg_hex);
+    let l2 = relative_luminance(bg_hex);
+    let (bright, dark) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (bright + 0.05) / (dark + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +178,37 @@ mod tests {
         assert_eq!(p1.chart_neutral, p2.chart_neutral);
         assert_eq!(p1.chart_slate, p2.chart_slate);
         assert_eq!(p1.chart_track, p2.chart_track);
+    }
+
+    #[test]
+    fn all_builtin_themes_meet_wcag_aa_contrast() {
+        let themes = [
+            PodpaneTheme::dark_obsidian(),
+            PodpaneTheme::smoked_gray_matte(),
+            PodpaneTheme::clean_light(),
+            PodpaneTheme::islands_frosted(),
+        ];
+
+        for theme in themes {
+            let palette = theme.resolve_tokens();
+            for bg in [&palette.bg_shell, &palette.bg_elevated] {
+                assert!(
+                    contrast_ratio_hex(&palette.text_primary, bg) >= 4.5,
+                    "primary contrast failed for {}",
+                    theme.name
+                );
+                assert!(
+                    contrast_ratio_hex(&palette.text_secondary, bg) >= 4.5,
+                    "secondary contrast failed for {}",
+                    theme.name
+                );
+                assert!(
+                    contrast_ratio_hex(&palette.text_muted, bg) >= 4.5,
+                    "muted contrast failed for {}: {}",
+                    theme.name,
+                    contrast_ratio_hex(&palette.text_muted, bg)
+                );
+            }
+        }
     }
 }
