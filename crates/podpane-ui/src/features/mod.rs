@@ -6,5 +6,6 @@ pub mod monitoring;
 pub mod networks;
 pub mod placeholder;
 pub mod pods;
+pub mod settings;
 pub mod topology;
 pub mod volumes;

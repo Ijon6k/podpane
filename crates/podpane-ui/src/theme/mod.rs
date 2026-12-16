@@ -113,3 +113,7 @@ pub fn cycle_theme(window: &mut Window, cx: &mut App) {
     };
     apply_theme(next, Some(window), cx);
 }
+
+pub fn theme_swatch_color(hex: &str) -> gpui_kit::Hsla {
+    tokens::parse_hex_hsla(hex)
+}

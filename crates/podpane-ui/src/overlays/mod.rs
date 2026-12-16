@@ -3,6 +3,7 @@ pub mod clone_git;
 pub mod command_palette;
 pub mod confirm_action;
 pub mod connect_host;
+pub mod crash_report;
 pub mod create_network;
 pub mod create_pod;
 pub mod create_volume;
@@ -10,15 +11,17 @@ pub mod dry_run_prune;
 pub mod engine_error;
 pub mod host_key_trust;
 pub mod host_switcher;
+pub mod import_theme;
 pub mod port_popover;
 pub mod pull_image;
 pub mod safe_mode;
+pub mod shortcuts;
 pub mod volume_backup;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, hsla,
+    StatefulInteractiveElement, Styled, div,
 };
 
 use crate::state::{ActiveOverlay, AppState};
@@ -42,6 +45,11 @@ pub struct OverlayInputs {
     pub git_url_input: Entity<InputState>,
     pub git_branch_input: Entity<InputState>,
     pub git_target_dir_input: Entity<InputState>,
+    pub theme_json_input: Entity<InputState>,
+    pub registry_host_input: Entity<InputState>,
+    pub registry_user_input: Entity<InputState>,
+    pub registry_secret_input: Entity<InputState>,
+    pub custom_accent_input: Entity<InputState>,
 }
 
 pub fn render_active_overlay(
@@ -57,7 +65,7 @@ pub fn render_active_overlay(
         .id("overlay-backdrop")
         .absolute()
         .inset_0()
-        .bg(hsla(0.0, 0.0, 0.0, 0.48))
+        .bg(cx.podpane_theme().tokens.overlay_scrim)
         .on_click(cx.listener(|this, _, _, cx| {
             this.state.update(cx, |s, _| s.close_overlay());
             cx.notify();
@@ -85,6 +93,11 @@ pub fn render_active_overlay(
         ActiveOverlay::ConfirmAction => confirm_action::render_confirm_action_modal(state, cx),
         ActiveOverlay::CloneGitRepo => clone_git::render_clone_git_modal(state, inputs, cx),
         ActiveOverlay::DryRunPrune => dry_run_prune::render_dry_run_prune_modal(state, cx),
+        ActiveOverlay::ImportThemeJson => {
+            import_theme::render_import_theme_modal(state, inputs, cx)
+        }
+        ActiveOverlay::CrashReport => crash_report::render_crash_report_modal(state, cx),
+        ActiveOverlay::KeyboardShortcuts => shortcuts::render_shortcuts_modal(state, cx),
     };
 
     Some(

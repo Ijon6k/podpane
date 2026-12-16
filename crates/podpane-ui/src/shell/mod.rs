@@ -15,9 +15,8 @@ use podpane_core::safety::WriteLockMode;
 use crate::components::{PaneButton, WriteLockPill};
 use crate::features::{
     containers::render_containers, deploy::render_deploy, home::render_home, images::render_images,
-    monitoring::render_monitoring, networks::render_networks,
-    placeholder::render_route_placeholder, pods::render_pods, topology::render_topology,
-    volumes::render_volumes,
+    monitoring::render_monitoring, networks::render_networks, pods::render_pods,
+    settings::render_settings, topology::render_topology, volumes::render_volumes,
 };
 use crate::overlays::{OverlayInputs, render_active_overlay};
 use crate::state::{ActiveOverlay, AppRoute, AppState, SettingsTab};
@@ -46,6 +45,11 @@ pub struct AppRoot {
     pub git_url_input: Entity<InputState>,
     pub git_branch_input: Entity<InputState>,
     pub git_target_dir_input: Entity<InputState>,
+    pub theme_json_input: Entity<InputState>,
+    pub registry_host_input: Entity<InputState>,
+    pub registry_user_input: Entity<InputState>,
+    pub registry_secret_input: Entity<InputState>,
+    pub custom_accent_input: Entity<InputState>,
 }
 
 impl std::fmt::Debug for AppRoot {
@@ -89,6 +93,15 @@ impl AppRoot {
         let git_branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("main"));
         let git_target_dir_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("/srv/stacks/repo"));
+        let theme_json_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Paste Podpane Theme JSON..."));
+        let registry_host_input = cx.new(|cx| InputState::new(window, cx).placeholder("ghcr.io"));
+        let registry_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("username"));
+        let registry_secret_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("PAT / password (saved to OS Keyring)")
+        });
+        let custom_accent_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Accent #RRGGBB"));
 
         Self {
             state,
@@ -110,6 +123,11 @@ impl AppRoot {
             git_url_input,
             git_branch_input,
             git_target_dir_input,
+            theme_json_input,
+            registry_host_input,
+            registry_user_input,
+            registry_secret_input,
+            custom_accent_input,
         }
     }
 
@@ -134,24 +152,6 @@ impl Render for AppRoot {
             .active_host()
             .is_some_and(podpane_core::model::HostProfile::is_remote_ssh);
 
-        let body_content = match state_snapshot.active_route {
-            AppRoute::Home => render_home(&state_snapshot, cx),
-            AppRoute::Containers => render_containers(&state_snapshot, cx),
-            AppRoute::PodsQuadlets => render_pods(&state_snapshot, cx),
-            AppRoute::Deploy => render_deploy(&state_snapshot, cx),
-            AppRoute::Images => render_images(&state_snapshot, cx),
-            AppRoute::Volumes => render_volumes(&state_snapshot, cx),
-            AppRoute::Networks => render_networks(&state_snapshot, cx),
-            AppRoute::Monitoring => render_monitoring(&state_snapshot, cx),
-            AppRoute::Topology => render_topology(&state_snapshot, cx),
-            other => render_route_placeholder(other, &state_snapshot, cx),
-        };
-
-        let is_topology = state_snapshot.active_route == AppRoute::Topology;
-        let title_bar = title_bar::render_window_title_bar(&state_snapshot, cx).into_any_element();
-        let sidebar = sidebar::render_sidebar(&state_snapshot, cx).into_any_element();
-        let drawer = inspector_drawer::render_inspector_drawer(&state_snapshot, _window, cx)
-            .into_any_element();
         let overlay_inputs = OverlayInputs {
             command_input: self.command_input.clone(),
             ssh_alias_input: self.ssh_alias_input.clone(),
@@ -169,7 +169,31 @@ impl Render for AppRoot {
             git_url_input: self.git_url_input.clone(),
             git_branch_input: self.git_branch_input.clone(),
             git_target_dir_input: self.git_target_dir_input.clone(),
+            theme_json_input: self.theme_json_input.clone(),
+            registry_host_input: self.registry_host_input.clone(),
+            registry_user_input: self.registry_user_input.clone(),
+            registry_secret_input: self.registry_secret_input.clone(),
+            custom_accent_input: self.custom_accent_input.clone(),
         };
+
+        let body_content = match state_snapshot.active_route {
+            AppRoute::Home => render_home(&state_snapshot, cx),
+            AppRoute::Containers => render_containers(&state_snapshot, cx),
+            AppRoute::PodsQuadlets => render_pods(&state_snapshot, cx),
+            AppRoute::Deploy => render_deploy(&state_snapshot, cx),
+            AppRoute::Images => render_images(&state_snapshot, cx),
+            AppRoute::Volumes => render_volumes(&state_snapshot, cx),
+            AppRoute::Networks => render_networks(&state_snapshot, cx),
+            AppRoute::Monitoring => render_monitoring(&state_snapshot, cx),
+            AppRoute::Topology => render_topology(&state_snapshot, cx),
+            AppRoute::Settings(tab) => render_settings(&state_snapshot, tab, &overlay_inputs, cx),
+        };
+
+        let is_topology = state_snapshot.active_route == AppRoute::Topology;
+        let title_bar = title_bar::render_window_title_bar(&state_snapshot, cx).into_any_element();
+        let sidebar = sidebar::render_sidebar(&state_snapshot, cx).into_any_element();
+        let drawer = inspector_drawer::render_inspector_drawer(&state_snapshot, _window, cx)
+            .into_any_element();
         let overlay = render_active_overlay(&state_snapshot, &overlay_inputs, cx);
 
         let on_toggle_sidebar = cx.listener(|this, _: &ToggleSidebar, _, cx| {

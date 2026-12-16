@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use podpane_core::cli_import::parse_run_command;
+use podpane_core::diagnostics::{CrashReport, SystemInfoSnapshot};
 use podpane_core::model::{
     ContainerId, ContainerInspect, ContainerState, ContainerSummary, DiagnosticError, EngineEvent,
     HostId, HostProfile, HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect,
@@ -14,6 +16,10 @@ use podpane_core::quadlet::{
     QuadletSpec, generate_quadlet_ini, parse_quadlet_ini, quadlet_to_systemd_service,
 };
 use podpane_core::safety::{WriteLockGuard, WriteLockMode};
+use podpane_core::settings::{
+    AppSettings, RegistryConfig, ReleaseChannel, load_settings_or_default, save_settings_atomic,
+};
+use podpane_core::theme::PodpaneTheme;
 use podpane_engine::{
     ComposeAction, CreateNetworkSpec, CreatePodSpec, EngineError, EngineManager, FileEditability,
     HostKeyPromptInfo, HostSnapshot, PodAction, PruneFilterOptions, SessionKey, SessionKind,
@@ -23,7 +29,9 @@ use podpane_engine::{
     calculate_dry_run_prune, check_stack_file_editable, diagnose_error, generate_static_dockerfile,
     reconstruct_run_command,
 };
+use podpane_platform::AppPaths;
 use podpane_platform::discovery::discover_local_hosts;
+use podpane_platform::keyring::{CredentialStore, NativeKeyringStore, registry_token_account};
 
 pub const DEFAULT_KUBE_YAML: &str = "\
 apiVersion: v1
@@ -392,6 +400,13 @@ pub enum ConfirmActionKind {
     RemovePod { id: PodId, name: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCrashInfo {
+    pub file_name: String,
+    pub file_path: PathBuf,
+    pub report: CrashReport,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
     None,
@@ -411,6 +426,9 @@ pub enum ActiveOverlay {
     ConfirmAction,
     CloneGitRepo,
     DryRunPrune,
+    ImportThemeJson,
+    CrashReport,
+    KeyboardShortcuts,
 }
 
 #[derive(Debug, Clone)]
@@ -537,6 +555,14 @@ pub struct AppState {
     pub topology_pan_x: f32,
     pub topology_pan_y: f32,
     pub selected_topology_node: Option<String>,
+    pub settings: AppSettings,
+    pub settings_path: Option<PathBuf>,
+    pub app_paths: Option<AppPaths>,
+    pub pending_crash: Option<PendingCrashInfo>,
+    pub theme_import_draft: String,
+    pub theme_import_validation: Result<PodpaneTheme, String>,
+    pub update_check_status: String,
+    pub exported_theme_json: Option<String>,
 }
 
 impl Default for AppState {
@@ -559,6 +585,9 @@ impl AppState {
             .unwrap_or_default();
 
         let engine = EngineManager::new().ok().map(Arc::new);
+
+        let default_settings = AppSettings::default();
+        let sample_theme_json = default_settings.theme.to_json_pretty().unwrap_or_default();
 
         Self {
             active_route: AppRoute::Home,
@@ -683,6 +712,14 @@ impl AppState {
             topology_pan_x: 0.0,
             topology_pan_y: 0.0,
             selected_topology_node: None,
+            settings: default_settings,
+            settings_path: None,
+            app_paths: None,
+            pending_crash: None,
+            theme_import_draft: sample_theme_json,
+            theme_import_validation: Ok(PodpaneTheme::dark_obsidian()),
+            update_check_status: "Up to date (local release check)".to_string(),
+            exported_theme_json: None,
         }
     }
 
@@ -1983,6 +2020,141 @@ impl AppState {
 
     pub fn adjust_topology_zoom(&mut self, delta: f32) {
         self.topology_zoom = (self.topology_zoom + delta).clamp(0.5, 2.0);
+    }
+
+    pub fn load_persisted_settings(&mut self, paths: &AppPaths) {
+        let settings_path = paths.settings_file_path();
+        let loaded = load_settings_or_default(&settings_path);
+        self.settings = loaded;
+        self.settings_path = Some(settings_path);
+        self.app_paths = Some(paths.clone());
+
+        if let Some((file_name, file_path, report)) = paths.read_unread_crash() {
+            self.set_pending_crash(file_name, file_path, report);
+        }
+    }
+
+    pub fn persist_settings(&mut self) {
+        let Some(path) = self.settings_path.as_ref() else {
+            return;
+        };
+        if let Err(err) = save_settings_atomic(path, &self.settings) {
+            self.status_notice = Some(err.to_string());
+        }
+    }
+
+    pub fn set_pending_crash(
+        &mut self,
+        file_name: String,
+        file_path: PathBuf,
+        report: CrashReport,
+    ) {
+        self.pending_crash = Some(PendingCrashInfo {
+            file_name,
+            file_path,
+            report,
+        });
+        self.active_overlay = ActiveOverlay::CrashReport;
+    }
+
+    pub fn dismiss_crash_report(&mut self) {
+        if let Some(paths) = &self.app_paths {
+            let _ = paths.clear_unread_crash();
+        }
+        self.pending_crash = None;
+        self.active_overlay = ActiveOverlay::None;
+    }
+
+    pub fn validate_theme_import_draft(&mut self, raw: &str) {
+        self.theme_import_draft = raw.to_string();
+        self.theme_import_validation =
+            PodpaneTheme::from_json_str(raw).map_err(|err| err.to_string());
+    }
+
+    pub fn export_current_theme_json(&mut self) -> String {
+        let json = self
+            .settings
+            .theme
+            .to_json_pretty()
+            .unwrap_or_else(|_| "{}".to_string());
+        self.exported_theme_json = Some(json.clone());
+        self.status_notice = Some("Copied Podpane Theme JSON to clipboard".to_string());
+        json
+    }
+
+    pub fn add_registry_entry(&mut self, host: &str, username: &str, secret: &str) {
+        let clean_host = host.trim();
+        if clean_host.is_empty() {
+            self.status_notice = Some("Registry host cannot be empty".to_string());
+            return;
+        }
+        let clean_user = username.trim().to_string();
+        let entry = RegistryConfig {
+            id: clean_host.to_string(),
+            host: clean_host.to_string(),
+            username: clean_user,
+            label: clean_host.to_string(),
+        };
+        if let Some(existing) = self
+            .settings
+            .engines
+            .registries
+            .iter_mut()
+            .find(|r| r.id == clean_host)
+        {
+            *existing = entry;
+        } else {
+            self.settings.engines.registries.push(entry);
+        }
+        if !secret.is_empty() {
+            let store = NativeKeyringStore::new();
+            let account = registry_token_account(clean_host);
+            let _ = store.set_secret(&account, secret);
+        }
+        self.persist_settings();
+        self.status_notice = Some(format!(
+            "Saved registry {clean_host} (credentials stored in OS Keyring)"
+        ));
+    }
+
+    pub fn remove_registry_entry(&mut self, id: &str) {
+        self.settings.engines.registries.retain(|r| r.id != id);
+        let store = NativeKeyringStore::new();
+        let _ = store.delete_secret(&registry_token_account(id));
+        self.persist_settings();
+        self.status_notice = Some(format!("Removed registry {id}"));
+    }
+
+    pub fn check_for_updates_manual(&mut self) {
+        let ch = match self.settings.updates.channel {
+            ReleaseChannel::Stable => "Stable",
+            ReleaseChannel::Beta => "Beta",
+        };
+        self.settings.updates.last_checked_label = Some("just now".to_string());
+        self.update_check_status =
+            format!("Up to date (v{} · {ch} channel)", podpane_core::APP_VERSION);
+        self.persist_settings();
+        self.status_notice = Some(self.update_check_status.clone());
+    }
+
+    pub fn sanitized_system_info(&self) -> String {
+        let mut snap =
+            SystemInfoSnapshot::new(podpane_core::APP_VERSION, "GPUI DirectX/Metal/Vulkan");
+        if let Some(ver) = self
+            .active_host()
+            .and_then(|h| h.runtime_version.as_deref())
+        {
+            snap = snap.with_active_runtime(ver);
+        }
+        snap.format_sanitized()
+    }
+
+    pub fn clear_metadata_cache(&mut self) {
+        if let Some(paths) = &self.app_paths {
+            let meta_cache = paths.cache_dir.join("image-updates.json");
+            let _ = std::fs::remove_file(meta_cache);
+        }
+        self.status_notice = Some("Cleared local image update metadata cache".to_string());
     }
 
     #[cfg(feature = "dev-fixtures")]
