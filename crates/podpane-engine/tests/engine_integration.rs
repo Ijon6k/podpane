@@ -367,8 +367,11 @@ async fn http_engine_decodes_containers_inspect_logs_and_events() {
 
     let events = engine.stream_events(Some(10)).await.unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].actor_name, "api-gateway");
-    assert_eq!(events[1].action, "die");
+    // Events are sorted newest-first (t=1700000120 before t=1700000100).
+    assert_eq!(events[0].actor_name, "worker");
+    assert_eq!(events[0].action, "die");
+    assert_eq!(events[1].actor_name, "api-gateway");
+    assert_eq!(events[1].action, "start");
 
     let _ = shutdown.send(());
 }
@@ -1243,7 +1246,9 @@ async fn http_client_reuses_keep_alive_connection_and_decodes_container_top() {
             let first_line = req.lines().next().unwrap_or("");
             let (status, extra_headers, body) = if first_line.starts_with("GET /_ping") {
                 ("200 OK", "Server: Libpod/5.8.9\r\n", b"OK".to_vec())
-            } else if first_line.starts_with("GET /containers/c1/top") {
+            } else if first_line.starts_with("GET /v4.0.0/libpod/containers/c1/top")
+                || first_line.starts_with("GET /containers/c1/top")
+            {
                 let json = r#"{"Titles":["USER","PID","%CPU","%MEM","COMMAND"],"Processes":[["root","42","1.5","0.8","nginx -g daemon off;"]]}"#;
                 (
                     "200 OK",
@@ -1283,4 +1288,186 @@ async fn http_client_reuses_keep_alive_connection_and_decodes_container_top() {
     assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
     drop(client);
     server_task.await.unwrap();
+}
+
+#[test]
+fn host_fs_guardrails_block_binaries_keys_and_oversized_while_allowing_small_configs() {
+    use podpane_engine::http_engine::{parse_engine_host_info, parse_libpod_bulk_stats};
+    use podpane_engine::{
+        MAX_STACK_TEXT_FILE_BYTES, StackFileGuardrail, classify_stack_file,
+        collect_importable_local_stack_files, cpu_percent_from_ticks, create_local_stack_directory,
+        is_allowed_stack_text_file, load_local_stack_workspace, parse_browse_dir_output,
+        parse_linux_host_metrics_output, parse_load_workspace_output, validate_stack_file_name,
+    };
+    use serde_json::json;
+
+    // Allowlist / blocklist filename checks
+    assert!(is_allowed_stack_text_file("compose.yml"));
+    assert!(is_allowed_stack_text_file(".env"));
+    assert!(is_allowed_stack_text_file(".env.production"));
+    assert!(is_allowed_stack_text_file("README.md"));
+    assert!(is_allowed_stack_text_file("notes.txt"));
+    assert!(is_allowed_stack_text_file("nginx.conf"));
+    assert!(is_allowed_stack_text_file("Dockerfile"));
+    assert!(!is_allowed_stack_text_file("cache.sqlite"));
+    assert!(!is_allowed_stack_text_file("backup.tar.gz"));
+    assert!(!is_allowed_stack_text_file("app.exe"));
+    assert!(!is_allowed_stack_text_file("id_ed25519"));
+    assert!(!is_allowed_stack_text_file("priv.pem"));
+    assert!(!is_allowed_stack_text_file("../escape.yml"));
+    assert!(validate_stack_file_name("../bad.yml").is_err());
+    assert!(validate_stack_file_name("secret.key").is_err());
+
+    assert_eq!(
+        classify_stack_file("huge.txt", (MAX_STACK_TEXT_FILE_BYTES + 1) as u64, None),
+        StackFileGuardrail::BlockedTooLarge {
+            size_bytes: (MAX_STACK_TEXT_FILE_BYTES + 1) as u64,
+            max_bytes: MAX_STACK_TEXT_FILE_BYTES,
+        }
+    );
+    assert_eq!(
+        classify_stack_file("weird.txt", 4, Some(&[0x41, 0x00, 0x42, 0x43])),
+        StackFileGuardrail::BlockedBinary
+    );
+
+    let root = std::env::temp_dir().join(format!("podpane-hostfs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ro_guard = WriteLockGuard::new(WriteLockMode::ReadOnly);
+    assert!(matches!(
+        create_local_stack_directory(
+            ro_guard,
+            "local",
+            &root.display().to_string(),
+            &[("compose.yml".to_string(), "services: {}".to_string())]
+        ),
+        Err(EngineError::WriteLocked { .. })
+    ));
+
+    let rw_guard = WriteLockGuard::new(WriteLockMode::UnlockedSession);
+    let created = create_local_stack_directory(
+        rw_guard,
+        "local",
+        &root.display().to_string(),
+        &[
+            (
+                "compose.yml".to_string(),
+                "services:\n  web:\n    image: nginx:alpine\n".to_string(),
+            ),
+            (".env".to_string(), "PORT=8080\n".to_string()),
+            ("nginx.conf".to_string(), "server {}\n".to_string()),
+            ("README.md".to_string(), "# Demo Stack\n".to_string()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(created.files.len(), 4);
+
+    // Drop binary, SSH key, and oversized (>256 KB) files into the directory directly.
+    std::fs::write(root.join("cache.sqlite"), b"SQLite format 3\x00binary").unwrap();
+    std::fs::write(root.join("id_rsa"), b"PRIVATE KEY DO NOT READ").unwrap();
+    std::fs::write(
+        root.join("huge.txt"),
+        vec![b'A'; MAX_STACK_TEXT_FILE_BYTES + 128],
+    )
+    .unwrap();
+
+    let loaded = load_local_stack_workspace(&root.display().to_string()).unwrap();
+    let sqlite_meta = loaded
+        .files
+        .iter()
+        .find(|f| f.name == "cache.sqlite")
+        .unwrap();
+    assert_eq!(sqlite_meta.guardrail, StackFileGuardrail::BlockedExtension);
+    assert!(sqlite_meta.content.is_empty());
+
+    let huge_meta = loaded.files.iter().find(|f| f.name == "huge.txt").unwrap();
+    assert!(matches!(
+        huge_meta.guardrail,
+        StackFileGuardrail::BlockedTooLarge { .. }
+    ));
+    assert!(huge_meta.content.is_empty());
+
+    let importable = collect_importable_local_stack_files(&root).unwrap();
+    let names: Vec<&str> = importable.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"compose.yml"));
+    assert!(names.contains(&".env"));
+    assert!(names.contains(&"nginx.conf"));
+    assert!(names.contains(&"README.md"));
+    assert!(!names.contains(&"cache.sqlite"));
+    assert!(!names.contains(&"id_rsa"));
+    assert!(!names.contains(&"huge.txt"));
+
+    let _ = std::fs::remove_dir_all(&root);
+
+    // POSIX script parser checks
+    let browse = parse_browse_dir_output(
+        "PWD\t/home/pixy/stacks\nD\tn8n\t1\nD\tnotes\t0\nF\tcache.sqlite\t4096\nF\tREADME.md\t512\n",
+    )
+    .unwrap();
+    assert_eq!(browse.current_path, "/home/pixy/stacks");
+    assert_eq!(browse.parent_path.as_deref(), Some("/home/pixy"));
+    assert_eq!(browse.directories[0].name, "n8n");
+    assert!(browse.directories[0].has_compose);
+    assert_eq!(browse.files[0].name, "README.md");
+    assert_eq!(
+        browse.files[1].guardrail,
+        StackFileGuardrail::BlockedExtension
+    );
+
+    let ws_out = parse_load_workspace_output(
+        "PWD\t/home/pixy/stacks/n8n\nBRANCH\tmain\nB64\tcompose.yml\t24\tc2VydmljZXM6CiAgYXBwOnt9Cg==\nMETA\tbig.yml\t524288\n",
+    )
+    .unwrap();
+    assert_eq!(ws_out.branch.as_deref(), Some("main"));
+    assert_eq!(ws_out.files[0].name, "compose.yml");
+    assert!(ws_out.files[0].content.contains("services:"));
+    assert!(matches!(
+        ws_out.files[1].guardrail,
+        StackFileGuardrail::BlockedTooLarge { .. }
+    ));
+
+    // Linux host metrics + Libpod stats parsers
+    let raw_metrics = "\
+CPU1 cpu  100 0 50 850 0 0 0 0 0 0
+CPU2 cpu  140 0 60 900 0 0 0 0 0 0
+===MEM===
+MemTotal:        6000000 kB
+MemFree:         2000000 kB
+MemAvailable:    4000000 kB
+===NET===
+lo: 1000 10 0 0 0 0 0 0 1000 10
+eth0: 500000 100 0 0 0 0 0 0 125000 80
+===DF===
+Filesystem 1B-blocks Used Available Use% Mounted on
+/dev/sdd 1000000000000 40000000000 960000000000 4% /
+";
+    let parsed_m = parse_linux_host_metrics_output(raw_metrics);
+    assert_eq!(parsed_m.mem_total_bytes, 6_000_000 * 1024);
+    assert_eq!(parsed_m.mem_used_bytes, 2_000_000 * 1024);
+    assert_eq!(parsed_m.net_rx_bytes, 500_000);
+    assert_eq!(parsed_m.net_tx_bytes, 125_000);
+    assert_eq!(parsed_m.disk_total_bytes, 1_000_000_000_000);
+    assert_eq!(parsed_m.disk_used_bytes, 40_000_000_000);
+    let pct = cpu_percent_from_ticks(parsed_m.cpu_1.unwrap(), parsed_m.cpu_2.unwrap()).unwrap();
+    assert!((pct - 50.0).abs() < 0.01);
+
+    let info = parse_engine_host_info(&json!({ "MemTotal": 6_212_431_872_u64, "NCPU": 12 }));
+    assert_eq!(info.mem_total_bytes, 6_212_431_872);
+    assert_eq!(info.cpus, 12);
+
+    let bulk = parse_libpod_bulk_stats(&json!({
+        "Stats": [{
+            "ContainerID": "c1",
+            "CPU": 12.5,
+            "MemUsage": 39202816_u64,
+            "PIDs": 8,
+            "CPUNano": 1000_u64,
+            "SystemNano": 2000_u64,
+            "Network": { "eth0": { "RxBytes": 1604, "TxBytes": 308 } }
+        }]
+    }));
+    assert_eq!(bulk.len(), 1);
+    assert_eq!(bulk[0].sample.container_id, "c1");
+    assert_eq!(bulk[0].sample.memory_bytes, 39_202_816);
+    assert_eq!(bulk[0].sample.net_rx_bytes, 1604);
+    assert_eq!(bulk[0].sample.net_tx_bytes, 308);
 }

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
+use futures_util::future::join_all;
 use podpane_core::model::{
     ContainerId, ContainerInspect, ContainerState, ContainerSummary, DiagnosticError,
     DiskUsageCategory, EngineEvent, HostId, HostProfile, HostStatus, HostTelemetry, HostTransport,
@@ -9,17 +11,25 @@ use podpane_core::model::{
     PodId, PodSummary, ProcessEntry, QuadletUnit, RuntimeKind, SshAuthMethod, StorageBreakdown,
     VolumeSummary, WritableDiffEntry,
 };
-use podpane_core::safety::WriteLockMode;
+use podpane_core::safety::{EngineOperation, WriteLockGuard, WriteLockMode};
 use podpane_platform::keyring::{
     CredentialStore, NativeKeyringStore, ssh_passphrase_account, ssh_password_account,
 };
-use podpane_platform::ssh::expand_tilde_path;
+use podpane_platform::ssh::{expand_tilde_path, shell_escape};
 use podpane_platform::wsl::{probe_wsl_systemd_and_sockets, start_distro, stop_distro};
 use tokio::runtime::{Builder, Runtime};
 
 use crate::client::{ContainerEngine, CreateNetworkSpec, ExecResult, GuardedEngine, LogOptions};
 use crate::doctor::diagnose_error;
 use crate::error::EngineError;
+use crate::host_fs::{
+    HostDirectoryListing, HostStackWorkspace, LinuxHostMetricsSample, browse_local_directory,
+    build_browse_dir_script, build_create_stack_script, build_linux_host_metrics_script,
+    build_load_workspace_script, build_write_file_script, cpu_percent_from_ticks,
+    create_local_stack_directory, load_local_stack_workspace, parse_browse_dir_output,
+    parse_linux_host_metrics_output, parse_load_workspace_output, posix_join,
+    validate_host_dir_path, write_local_stack_file,
+};
 use crate::http_engine::HttpEngineClient;
 use crate::podman::{CreatePodSpec, PodAction, PodmanEngine};
 use crate::pty::SessionMultiplexer;
@@ -68,6 +78,15 @@ pub struct HostKeyPromptInfo {
     pub is_mismatch: bool,
 }
 
+#[derive(Debug, Clone)]
+struct HostMetricCursor {
+    sampled_at: Instant,
+    cpu_ticks: Option<(u64, u64)>,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    container_cpu_ns: HashMap<String, (u64, u64)>,
+}
+
 #[derive(Debug)]
 pub struct EngineManager {
     runtime: Runtime,
@@ -77,6 +96,7 @@ pub struct EngineManager {
     ephemeral_ssh_creds: Mutex<HashMap<HostId, SshRuntimeCredentials>>,
     resolved_wsl_sockets: Mutex<HashMap<HostId, (String, RuntimeKind)>>,
     resolved_ssh_sockets: Mutex<HashMap<HostId, (String, RuntimeKind)>>,
+    metric_cursors: Mutex<HashMap<HostId, HostMetricCursor>>,
     pub tunnels: Mutex<TunnelRegistry>,
     pub multiplexer: Mutex<SessionMultiplexer>,
     pub lock_on_host_switch: bool,
@@ -100,6 +120,7 @@ impl EngineManager {
             ephemeral_ssh_creds: Mutex::new(HashMap::new()),
             resolved_wsl_sockets: Mutex::new(HashMap::new()),
             resolved_ssh_sockets: Mutex::new(HashMap::new()),
+            metric_cursors: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(TunnelRegistry::new()),
             multiplexer: Mutex::new(SessionMultiplexer::default()),
             lock_on_host_switch: true,
@@ -546,6 +567,9 @@ impl EngineManager {
         if let Ok(mut guard) = self.locks.lock() {
             guard.remove(host_id);
         }
+        if let Ok(mut guard) = self.metric_cursors.lock() {
+            guard.remove(host_id);
+        }
     }
 
     pub fn set_ssh_credentials(
@@ -777,6 +801,306 @@ impl EngineManager {
         ))
     }
 
+    async fn exec_posix_script_async(
+        &self,
+        profile: &HostProfile,
+        script: &str,
+    ) -> Result<ExecResult, EngineError> {
+        match &profile.transport {
+            HostTransport::WslDistro { distro_name, .. } => {
+                use tokio::io::AsyncWriteExt as _;
+
+                let mut child = tokio::process::Command::new("wsl.exe");
+                #[cfg(windows)]
+                child.creation_flags(0x0800_0000);
+                let mut spawned = child
+                    .args(["-d", distro_name, "-e", "sh", "-s"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| {
+                        EngineError::Transport(format!("failed to run wsl script: {e}"))
+                    })?;
+                if let Some(mut stdin) = spawned.stdin.take() {
+                    let clean = script.replace('\r', "");
+                    let _ = stdin.write_all(clean.as_bytes()).await;
+                    if !clean.ends_with('\n') {
+                        let _ = stdin.write_all(b"\n").await;
+                    }
+                }
+                let out = spawned.wait_with_output().await.map_err(|e| {
+                    EngineError::Transport(format!("failed to read wsl output: {e}"))
+                })?;
+                Ok(output_to_exec_result(out))
+            }
+            HostTransport::RemoteSsh { .. } => {
+                let session = {
+                    let guard = self.ssh_sessions.lock().await;
+                    guard.get(&profile.id).cloned()
+                }
+                .ok_or_else(|| {
+                    EngineError::Ssh(
+                        "SSH session is not connected yet; connect host first".to_string(),
+                    )
+                })?;
+                session.exec_command(script).await
+            }
+            #[cfg(unix)]
+            HostTransport::LocalUnixSocket { .. } => {
+                use tokio::io::AsyncWriteExt as _;
+
+                let mut spawned = tokio::process::Command::new("sh")
+                    .arg("-s")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| {
+                        EngineError::Transport(format!("failed to run local shell script: {e}"))
+                    })?;
+                if let Some(mut stdin) = spawned.stdin.take() {
+                    let _ = stdin.write_all(script.as_bytes()).await;
+                    let _ = stdin.write_all(b"\n").await;
+                }
+                let out = spawned.wait_with_output().await.map_err(|e| {
+                    EngineError::Transport(format!("failed to read local shell output: {e}"))
+                })?;
+                Ok(output_to_exec_result(out))
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(EngineError::Transport(
+                "POSIX script execution not supported on this transport".to_string(),
+            )),
+        }
+    }
+
+    pub fn browse_host_directory(
+        &self,
+        profile: &HostProfile,
+        dir_path: Option<&str>,
+    ) -> Result<HostDirectoryListing, EngineError> {
+        if matches!(
+            profile.transport,
+            HostTransport::LocalUnixSocket { .. } | HostTransport::WindowsNamedPipe { .. }
+        ) {
+            return browse_local_directory(dir_path);
+        }
+        let script = build_browse_dir_script(dir_path)?;
+        let timeout_secs = self.op_timeout_secs.max(10);
+        let out = self.runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                self.exec_posix_script_async(profile, &script),
+            )
+            .await
+            .map_err(|_| EngineError::Transport("Directory browse timed out".to_string()))?
+        })?;
+        if out.exit_code != 0 && !out.stdout.contains("PWD\t") {
+            let msg = if out.stdout.contains("ERR:") {
+                out.stdout
+            } else {
+                format!("Failed to browse directory: {}", out.stderr.trim())
+            };
+            return parse_browse_dir_output(&msg);
+        }
+        parse_browse_dir_output(&out.stdout)
+    }
+
+    pub fn load_host_stack_workspace(
+        &self,
+        profile: &HostProfile,
+        dir_path: &str,
+    ) -> Result<HostStackWorkspace, EngineError> {
+        if matches!(
+            profile.transport,
+            HostTransport::LocalUnixSocket { .. } | HostTransport::WindowsNamedPipe { .. }
+        ) {
+            return load_local_stack_workspace(dir_path);
+        }
+        let script = build_load_workspace_script(dir_path)?;
+        let timeout_secs = self.op_timeout_secs.max(12);
+        let out = self.runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                self.exec_posix_script_async(profile, &script),
+            )
+            .await
+            .map_err(|_| EngineError::Transport("Loading stack workspace timed out".to_string()))?
+        })?;
+        if out.exit_code != 0 && !out.stdout.contains("PWD\t") {
+            let detail = out.stderr.trim();
+            return Err(EngineError::Transport(if detail.is_empty() {
+                format!("Cannot open stack folder '{dir_path}'")
+            } else {
+                format!("Cannot open stack folder '{dir_path}': {detail}")
+            }));
+        }
+        parse_load_workspace_output(&out.stdout)
+    }
+
+    pub fn write_host_stack_file(
+        &self,
+        profile: &HostProfile,
+        guard: WriteLockGuard,
+        dir_path: &str,
+        file_name: &str,
+        content: &str,
+    ) -> Result<(), EngineError> {
+        if matches!(
+            profile.transport,
+            HostTransport::LocalUnixSocket { .. } | HostTransport::WindowsNamedPipe { .. }
+        ) {
+            return write_local_stack_file(guard, &profile.label, dir_path, file_name, content);
+        }
+        let script = build_write_file_script(guard, &profile.label, dir_path, file_name, content)?;
+        let timeout_secs = self.op_timeout_secs.max(10);
+        let out = self.runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                self.exec_posix_script_async(profile, &script),
+            )
+            .await
+            .map_err(|_| EngineError::Transport("Saving stack file timed out".to_string()))?
+        })?;
+        if out.exit_code != 0 {
+            return Err(EngineError::Transport(format!(
+                "Failed saving '{file_name}': {}",
+                out.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn create_host_stack_directory(
+        &self,
+        profile: &HostProfile,
+        guard: WriteLockGuard,
+        dir_path: &str,
+        files: &[(String, String)],
+    ) -> Result<HostStackWorkspace, EngineError> {
+        if matches!(
+            profile.transport,
+            HostTransport::LocalUnixSocket { .. } | HostTransport::WindowsNamedPipe { .. }
+        ) {
+            return create_local_stack_directory(guard, &profile.label, dir_path, files);
+        }
+        let script = build_create_stack_script(guard, &profile.label, dir_path, files)?;
+        let timeout_secs = self.op_timeout_secs.max(12);
+        let out = self.runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                self.exec_posix_script_async(profile, &script),
+            )
+            .await
+            .map_err(|_| EngineError::Transport("Creating stack folder timed out".to_string()))?
+        })?;
+        if out.exit_code != 0 {
+            return Err(EngineError::Transport(format!(
+                "Failed creating stack folder '{dir_path}': {}",
+                out.stderr.trim()
+            )));
+        }
+        self.load_host_stack_workspace(profile, dir_path)
+    }
+
+    pub fn mkdir_on_host(
+        &self,
+        profile: &HostProfile,
+        guard: WriteLockGuard,
+        parent_dir: &str,
+        folder_name: &str,
+    ) -> Result<String, EngineError> {
+        guard
+            .authorize(&profile.label, EngineOperation::SaveRemoteFile)
+            .map_err(|_| EngineError::WriteLocked {
+                host_alias: profile.label.clone(),
+                operation: EngineOperation::SaveRemoteFile.label(),
+            })?;
+        let clean_folder = folder_name.trim();
+        if clean_folder.is_empty()
+            || clean_folder == "."
+            || clean_folder == ".."
+            || clean_folder.contains('/')
+            || clean_folder.contains('\\')
+            || clean_folder.chars().any(|c| c.is_control())
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "invalid folder name: {folder_name}"
+            )));
+        }
+        if matches!(
+            profile.transport,
+            HostTransport::LocalUnixSocket { .. } | HostTransport::WindowsNamedPipe { .. }
+        ) {
+            let parent = expand_tilde_path(&validate_host_dir_path(parent_dir)?);
+            let target = parent.join(clean_folder);
+            std::fs::create_dir_all(&target).map_err(|e| {
+                EngineError::Transport(format!("failed to create folder {}: {e}", target.display()))
+            })?;
+            return Ok(target.display().to_string());
+        }
+        let full = posix_join(&validate_host_dir_path(parent_dir)?, clean_folder);
+        let target_expr = if let Some(rest) = full.strip_prefix("~/") {
+            format!("\"$HOME\"/{}", shell_escape(rest))
+        } else {
+            shell_escape(&full)
+        };
+        let script = format!("set -e\nmkdir -p -- {target_expr}\ncd -- {target_expr}\npwd\n");
+        let timeout_secs = self.op_timeout_secs.max(10);
+        let out = self.runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                self.exec_posix_script_async(profile, &script),
+            )
+            .await
+            .map_err(|_| EngineError::Transport("Creating directory timed out".to_string()))?
+        })?;
+        if out.exit_code != 0 {
+            return Err(EngineError::Transport(format!(
+                "Failed creating directory: {}",
+                out.stderr.trim()
+            )));
+        }
+        Ok(out
+            .stdout
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&full)
+            .to_string())
+    }
+
+    async fn probe_linux_host_metrics_async(
+        &self,
+        profile: &HostProfile,
+        has_prior_cursor: bool,
+    ) -> Option<LinuxHostMetricsSample> {
+        let supports_posix_metrics = match &profile.transport {
+            HostTransport::WslDistro { .. } | HostTransport::RemoteSsh { .. } => true,
+            #[cfg(target_os = "linux")]
+            HostTransport::LocalUnixSocket { .. } => true,
+            _ => false,
+        };
+        if !supports_posix_metrics {
+            return None;
+        }
+        let script = build_linux_host_metrics_script(!has_prior_cursor);
+        let Ok(Ok(res)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.exec_posix_script_async(profile, script),
+        )
+        .await
+        else {
+            return None;
+        };
+        if res.stdout.trim().is_empty() {
+            return None;
+        }
+        Some(parse_linux_host_metrics_output(&res.stdout))
+    }
+
     async fn probe_and_snapshot_async(
         &self,
         profile: &HostProfile,
@@ -994,90 +1318,277 @@ impl EngineManager {
                     rtt_ms = ping.rtt_ms,
                     "host engine connected"
                 );
-                let mut containers = engine.list_containers(true).await.unwrap_or_default();
-                let images = engine.list_images().await.unwrap_or_default();
-                let volumes = engine.list_volumes().await.unwrap_or_default();
-                let networks = engine.list_networks().await.unwrap_or_default();
-                let pods = if matches!(
+                let has_prior_cursor = self
+                    .metric_cursors
+                    .lock()
+                    .map(|g| g.contains_key(&effective_profile.id))
+                    .unwrap_or(false);
+
+                let is_podman = matches!(
                     ping.runtime,
                     RuntimeKind::PodmanRootful | RuntimeKind::PodmanRootless
-                ) {
-                    engine.list_pods().await.unwrap_or_default()
-                } else {
-                    Vec::new()
+                );
+                let pods_fut = async {
+                    if is_podman {
+                        engine.list_pods().await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let host_metrics_fut =
+                    self.probe_linux_host_metrics_async(&effective_profile, has_prior_cursor);
+                let info_fut = async {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), engine.engine_info())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                };
+                let df_fut = async {
+                    tokio::time::timeout(std::time::Duration::from_secs(3), engine.disk_usage())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                };
+                let events_fut = async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        engine.stream_events(Some(50)),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
                 };
 
-                let mut net_rx_total = 0_u64;
-                let mut net_tx_total = 0_u64;
-                let mut stats_count = 0_usize;
-                for ctr in &mut containers {
-                    if matches!(ctr.state, ContainerState::Running) && stats_count < 16 {
-                        stats_count += 1;
-                        if let Ok(Ok(sample)) = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            engine.container_stats(&ctr.id),
-                        )
-                        .await
+                let (
+                    containers_res,
+                    images_res,
+                    volumes_res,
+                    networks_res,
+                    pods,
+                    linux_metrics,
+                    engine_host_info,
+                    mut storage_breakdown,
+                    engine_events,
+                ) = tokio::join!(
+                    engine.list_containers(true),
+                    engine.list_images(),
+                    engine.list_volumes(),
+                    engine.list_networks(),
+                    pods_fut,
+                    host_metrics_fut,
+                    info_fut,
+                    df_fut,
+                    events_fut,
+                );
+
+                let mut containers = containers_res.unwrap_or_default();
+                let images = images_res.unwrap_or_default();
+                let volumes = volumes_res.unwrap_or_default();
+                let networks = networks_res.unwrap_or_default();
+
+                // Collect per-container stats via Podman's single bulk endpoint (<20ms) or concurrent Docker stats.
+                let prev_cursor = self
+                    .metric_cursors
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&effective_profile.id).cloned());
+                let mut next_container_cpu_ns: HashMap<String, (u64, u64)> = HashMap::new();
+                let mut ctr_net_rx_sum = 0_u64;
+                let mut ctr_net_tx_sum = 0_u64;
+
+                let bulk_stats = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    engine.bulk_container_stats(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+
+                if let Some(raw_stats) = bulk_stats {
+                    for stat in raw_stats {
+                        ctr_net_rx_sum = ctr_net_rx_sum.saturating_add(stat.sample.net_rx_bytes);
+                        ctr_net_tx_sum = ctr_net_tx_sum.saturating_add(stat.sample.net_tx_bytes);
+                        if let (Some(c_ns), Some(s_ns)) = (stat.cpu_nano, stat.system_nano) {
+                            next_container_cpu_ns
+                                .insert(stat.sample.container_id.clone(), (c_ns, s_ns));
+                        }
+                        if let Some(ctr) = containers.iter_mut().find(|c| {
+                            c.id.as_str() == stat.sample.container_id
+                                || c.id.as_str().starts_with(&stat.sample.container_id)
+                                || stat.sample.container_id.starts_with(c.id.as_str())
+                        }) {
+                            let computed_cpu = if let (Some(c_ns), Some(s_ns), Some(prev)) =
+                                (stat.cpu_nano, stat.system_nano, prev_cursor.as_ref())
+                                && let Some(&(prev_c, prev_s)) =
+                                    prev.container_cpu_ns.get(&stat.sample.container_id)
+                                && s_ns > prev_s
+                                && c_ns >= prev_c
+                            {
+                                ((c_ns - prev_c) as f64 / (s_ns - prev_s) as f64) * 100.0
+                            } else {
+                                stat.sample.cpu_percent
+                            };
+                            ctr.cpu_percent = computed_cpu.max(0.0);
+                            ctr.memory_bytes = stat.sample.memory_bytes;
+                        }
+                    }
+                } else {
+                    let running_ids: Vec<ContainerId> = containers
+                        .iter()
+                        .filter(|c| matches!(c.state, ContainerState::Running))
+                        .take(16)
+                        .map(|c| c.id.clone())
+                        .collect();
+                    let stat_futs = running_ids.iter().map(|cid| {
+                        let eng = Arc::clone(&engine);
+                        let cid = cid.clone();
+                        async move {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                eng.container_stats(&cid),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        }
+                    });
+                    for sample in join_all(stat_futs).await.into_iter().flatten() {
+                        ctr_net_rx_sum = ctr_net_rx_sum.saturating_add(sample.net_rx_bytes);
+                        ctr_net_tx_sum = ctr_net_tx_sum.saturating_add(sample.net_tx_bytes);
+                        if let Some(ctr) = containers
+                            .iter_mut()
+                            .find(|c| c.id.as_str() == sample.container_id)
                         {
                             ctr.cpu_percent = sample.cpu_percent;
                             ctr.memory_bytes = sample.memory_bytes;
-                            net_rx_total = net_rx_total.saturating_add(sample.net_rx_bytes);
-                            net_tx_total = net_tx_total.saturating_add(sample.net_tx_bytes);
                         }
                     }
                 }
 
-                let mut top_processes = Vec::new();
-                let mut top_count = 0_usize;
-                for ctr in &containers {
-                    if matches!(ctr.state, ContainerState::Running) && top_count < 8 {
-                        top_count += 1;
-                        if let Ok(Ok(procs)) = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            engine.container_top(&ctr.id, &ctr.name),
-                        )
-                        .await
-                        {
-                            top_processes.extend(procs);
+                // Concurrent container `top` across up to 8 running non-infra workloads.
+                let top_futs = containers
+                    .iter()
+                    .filter(|c| {
+                        matches!(c.state, ContainerState::Running) && !c.name.ends_with("-infra")
+                    })
+                    .take(8)
+                    .map(|c| {
+                        let cid = c.id.clone();
+                        let cname = c.name.clone();
+                        let eng = Arc::clone(&engine);
+                        async move {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                eng.container_top(&cid, &cname),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default()
                         }
-                    }
-                }
+                    });
+                let top_processes: Vec<ProcessEntry> =
+                    join_all(top_futs).await.into_iter().flatten().collect();
 
-                let mut storage_breakdown = match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    engine.disk_usage(),
-                )
-                .await
-                {
-                    Ok(Ok(df)) => df,
-                    _ => StorageBreakdown::default(),
-                };
                 if storage_breakdown.categories.is_empty()
                     && (!containers.is_empty() || !images.is_empty() || !volumes.is_empty())
                 {
                     storage_breakdown = fallback_storage_breakdown(&containers, &images, &volumes);
                 }
 
-                let engine_events = match tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    engine.stream_events(Some(50)),
-                )
-                .await
-                {
-                    Ok(Ok(events)) => events,
-                    _ => Vec::new(),
-                };
-
-                let mut telemetry = HostTelemetry::default();
-                telemetry.cpu_percent = containers.iter().map(|c| c.cpu_percent).sum();
-                telemetry.memory_used_bytes = containers.iter().map(|c| c.memory_bytes).sum();
-                telemetry.net_rx_bytes_per_sec = net_rx_total;
-                telemetry.net_tx_bytes_per_sec = net_tx_total;
-                telemetry.storage_used_bytes = storage_breakdown
+                let oci_storage_bytes: u64 = storage_breakdown
                     .categories
                     .iter()
                     .map(|c| c.size_bytes)
                     .sum();
+
+                if let Some(lm) = linux_metrics
+                    && lm.disk_total_bytes > 0
+                {
+                    storage_breakdown.host_total_bytes = lm.disk_total_bytes;
+                    storage_breakdown.host_free_bytes = lm.disk_avail_bytes;
+                }
+
+                let now_inst = Instant::now();
+                let curr_net_rx = linux_metrics
+                    .filter(|lm| lm.net_rx_bytes > 0 || lm.net_tx_bytes > 0)
+                    .map_or(ctr_net_rx_sum, |lm| lm.net_rx_bytes);
+                let curr_net_tx = linux_metrics
+                    .filter(|lm| lm.net_rx_bytes > 0 || lm.net_tx_bytes > 0)
+                    .map_or(ctr_net_tx_sum, |lm| lm.net_tx_bytes);
+
+                let (net_rx_rate, net_tx_rate) = if let Some(prev) = prev_cursor.as_ref() {
+                    let elapsed = now_inst.duration_since(prev.sampled_at).as_secs_f64();
+                    if elapsed >= 0.25 {
+                        let rx = (curr_net_rx.saturating_sub(prev.net_rx_bytes) as f64 / elapsed)
+                            .round() as u64;
+                        let tx = (curr_net_tx.saturating_sub(prev.net_tx_bytes) as f64 / elapsed)
+                            .round() as u64;
+                        (rx, tx)
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (0, 0)
+                };
+
+                let curr_cpu_ticks = linux_metrics.and_then(|lm| lm.cpu_2.or(lm.cpu_1));
+                let host_cpu_percent = if let (Some(prev_ticks), Some(curr_ticks)) = (
+                    prev_cursor.as_ref().and_then(|p| p.cpu_ticks),
+                    curr_cpu_ticks,
+                ) {
+                    cpu_percent_from_ticks(prev_ticks, curr_ticks)
+                } else if let Some(lm) = linux_metrics
+                    && let (Some(t1), Some(t2)) = (lm.cpu_1, lm.cpu_2)
+                {
+                    cpu_percent_from_ticks(t1, t2)
+                } else {
+                    None
+                };
+
+                if let Ok(mut cursors) = self.metric_cursors.lock() {
+                    cursors.insert(
+                        effective_profile.id.clone(),
+                        HostMetricCursor {
+                            sampled_at: now_inst,
+                            cpu_ticks: curr_cpu_ticks,
+                            net_rx_bytes: curr_net_rx,
+                            net_tx_bytes: curr_net_tx,
+                            container_cpu_ns: next_container_cpu_ns,
+                        },
+                    );
+                }
+
+                let ctr_mem_sum: u64 = containers.iter().map(|c| c.memory_bytes).sum();
+                let ctr_cpu_sum: f64 = containers.iter().map(|c| c.cpu_percent).sum();
+
+                let mut telemetry = HostTelemetry::default();
+                telemetry.cpu_percent =
+                    host_cpu_percent.unwrap_or_else(|| ctr_cpu_sum.clamp(0.0, 100.0));
+                if let Some(lm) = linux_metrics
+                    && lm.mem_total_bytes > 0
+                {
+                    telemetry.memory_total_bytes = lm.mem_total_bytes;
+                    telemetry.memory_used_bytes = lm.mem_used_bytes;
+                } else {
+                    telemetry.memory_total_bytes = engine_host_info.mem_total_bytes;
+                    telemetry.memory_used_bytes = ctr_mem_sum;
+                }
+                telemetry.net_rx_bytes_per_sec = net_rx_rate;
+                telemetry.net_tx_bytes_per_sec = net_tx_rate;
+                if let Some(lm) = linux_metrics
+                    && lm.disk_total_bytes > 0
+                {
+                    telemetry.storage_total_bytes = lm.disk_total_bytes;
+                    telemetry.storage_used_bytes = lm.disk_used_bytes;
+                } else {
+                    telemetry.storage_total_bytes = storage_breakdown.host_total_bytes;
+                    telemetry.storage_used_bytes = oci_storage_bytes;
+                }
 
                 HostSnapshot {
                     host_id: effective_profile.id.clone(),

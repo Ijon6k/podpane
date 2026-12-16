@@ -1056,3 +1056,116 @@ fn host_switcher_three_dot_menu_renames_and_deletes_host(cx: &mut TestAppContext
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn deploy_compose_entry_hub_modals_and_workspace_guardrails(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-deploy", cx);
+
+        // 04a Entry Hub cards render when no workspace is selected
+        window.click("deploy-entry-new-stack", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::NewComposeStack
+        );
+        window.click(("new-stack-tpl", 1usize), cx);
+        window.click("new-stack-cancel-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
+
+        window.click("deploy-entry-open-host-folder", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::BrowseHostFolder
+        );
+        window.click("host-browser-cancel-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
+
+        // Open a Compose stack workspace with both allowed text files and a blocked binary file
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.stack_folders.push(StackFolderItem {
+                    name: "demo-stack".to_string(),
+                    directory: "/home/pixy/stacks/demo-stack".to_string(),
+                    branch: Some("main".to_string()),
+                    source_kind: StackSourceKind::GitRepo,
+                    running: true,
+                    files: vec![
+                        StackFileItem {
+                            path: "compose.yml".to_string(),
+                            size_bytes: 54,
+                            content: "services:\n  api:\n    image: nginx:1.27-alpine\n"
+                                .to_string(),
+                            is_binary: false,
+                            modified: false,
+                        },
+                        StackFileItem {
+                            path: ".env".to_string(),
+                            size_bytes: 14,
+                            content: "APP_PORT=8080\n".to_string(),
+                            is_binary: false,
+                            modified: false,
+                        },
+                        StackFileItem {
+                            path: "README.md".to_string(),
+                            size_bytes: 28,
+                            content: "# Demo Stack\n\nReady to deploy.\n".to_string(),
+                            is_binary: false,
+                            modified: false,
+                        },
+                        StackFileItem {
+                            path: "cache.sqlite".to_string(),
+                            size_bytes: 4096,
+                            content: String::new(),
+                            is_binary: true,
+                            modified: false,
+                        },
+                    ],
+                });
+            });
+        });
+
+        window.render_frame(cx);
+        window.click("stack-open-editor-0", cx);
+        assert_eq!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .selected_stack_folder
+                .as_deref(),
+            Some("demo-stack")
+        );
+        assert_eq!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .selected_stack_file
+                .as_deref(),
+            Some("compose.yml")
+        );
+
+        // Clicking blocked binary file triggers guardrail warning rather than opening editor
+        window.click(("stack-file", 3usize), cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("guardrail"))
+        );
+
+        // Back button returns cleanly to 04a Entry Hub
+        window.click("compose-back-hub-btn", cx);
+        assert_eq!(root.read(cx).state().read(cx).selected_stack_folder, None);
+    })
+    .unwrap();
+}

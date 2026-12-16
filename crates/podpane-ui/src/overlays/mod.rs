@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod browse_host_folder;
 pub mod clone_git;
 pub mod command_palette;
 pub mod confirm_action;
@@ -13,6 +14,7 @@ pub mod host_key_trust;
 pub mod host_switcher;
 pub mod import_theme;
 pub mod licenses;
+pub mod new_compose_stack;
 pub mod port_popover;
 pub mod pull_image;
 pub mod safe_mode;
@@ -58,6 +60,11 @@ pub struct OverlayInputs {
     pub registry_secret_input: Entity<InputState>,
     pub custom_accent_input: Entity<InputState>,
     pub host_rename_input: Entity<InputState>,
+    pub host_browser_path_input: Entity<InputState>,
+    pub host_browser_mkdir_input: Entity<InputState>,
+    pub new_stack_name_input: Entity<InputState>,
+    pub new_stack_parent_input: Entity<InputState>,
+    pub compose_new_file_input: Entity<InputState>,
 }
 
 pub fn render_active_overlay(
@@ -107,6 +114,12 @@ pub fn render_active_overlay(
         ActiveOverlay::PortForwardPopover => port_popover::render_port_popover(state, cx),
         ActiveOverlay::ConfirmAction => confirm_action::render_confirm_action_modal(state, cx),
         ActiveOverlay::CloneGitRepo => clone_git::render_clone_git_modal(state, inputs, cx),
+        ActiveOverlay::BrowseHostFolder => {
+            browse_host_folder::render_browse_host_folder_modal(state, inputs, cx)
+        }
+        ActiveOverlay::NewComposeStack => {
+            new_compose_stack::render_new_compose_stack_modal(state, inputs, cx)
+        }
         ActiveOverlay::DryRunPrune => dry_run_prune::render_dry_run_prune_modal(state, cx),
         ActiveOverlay::ImportThemeJson => {
             import_theme::render_import_theme_modal(state, inputs, cx)

@@ -1,6 +1,9 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AnyElement, ClipboardItem, Context, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::{
+    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, div, px,
+};
 use podpane_core::model::{HostStatus, HostTransport};
 
 use crate::components::{
@@ -104,19 +107,42 @@ pub fn render_home(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) ->
                                     .text_color(tokens.text_muted)
                                     .child(format!("{} groups", state.stacks.len())),
                             )
-                            .children(state.stacks.iter().map(|stack| {
+                            .children(state.stacks.iter().enumerate().map(|(idx, stack)| {
                                 let tone = if stack.healthy {
                                     StatusTone::Green
                                 } else {
                                     StatusTone::Amber
                                 };
+                                let stack_name_click = stack.name.clone();
+                                let is_compose = stack.kind_badge == "Compose";
                                 div()
+                                    .id(("home-stack-row", idx))
+                                    .test_support()
                                     .px(px(12.0))
                                     .py(px(10.0))
                                     .rounded(tokens.radius_control)
                                     .bg(tokens.bg_control)
                                     .border_1()
                                     .border_color(tokens.line_hairline)
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.border_color(tokens.line_strong).bg(tokens.bg_hover)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if is_compose {
+                                            this.open_compose_stack_by_name(
+                                                &stack_name_click,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.state.update(cx, |s, _| {
+                                                s.container_stack_filter = None;
+                                                s.navigate(AppRoute::Containers);
+                                            });
+                                            cx.notify();
+                                        }
+                                    }))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -299,12 +325,18 @@ fn render_stats_row(state: &AppState, cx: &Context<crate::shell::AppRoot>) -> im
     let tokens = &cx.podpane_theme().tokens;
     let t = &state.telemetry;
 
+    let is_connected = state
+        .active_host()
+        .is_some_and(|h| matches!(h.status, HostStatus::Connected { .. }));
+
     let mem_value = if t.memory_total_bytes > 0 {
         format!(
             "{:.1} / {:.1} GB",
             t.memory_used_bytes as f64 / 1e9,
             t.memory_total_bytes as f64 / 1e9
         )
+    } else if is_connected && t.memory_used_bytes > 0 {
+        format!("{:.1} GB", t.memory_used_bytes as f64 / 1e9)
     } else {
         "—".to_string()
     };
@@ -325,17 +357,34 @@ fn render_stats_row(state: &AppState, cx: &Context<crate::shell::AppRoot>) -> im
         tokens.text_primary
     };
 
-    let net_value = if t.net_rx_bytes_per_sec > 0 || t.net_tx_bytes_per_sec > 0 {
-        format!(
-            "{:.1} / {:.1} MB/s",
-            t.net_rx_bytes_per_sec as f64 / 1e6,
-            t.net_tx_bytes_per_sec as f64 / 1e6
-        )
+    let net_value = if is_connected || t.net_rx_bytes_per_sec > 0 || t.net_tx_bytes_per_sec > 0 {
+        if t.net_rx_bytes_per_sec > 0
+            && t.net_rx_bytes_per_sec < 100_000
+            && t.net_tx_bytes_per_sec < 100_000
+        {
+            format!(
+                "{:.1} / {:.1} KB/s",
+                t.net_rx_bytes_per_sec as f64 / 1e3,
+                t.net_tx_bytes_per_sec as f64 / 1e3
+            )
+        } else {
+            format!(
+                "{:.1} / {:.1} MB/s",
+                t.net_rx_bytes_per_sec as f64 / 1e6,
+                t.net_tx_bytes_per_sec as f64 / 1e6
+            )
+        }
     } else {
         "—".to_string()
     };
 
     let storage_value = if t.storage_total_bytes > 0 {
+        format!(
+            "{:.1} / {:.0} GB",
+            t.storage_used_bytes as f64 / 1e9,
+            t.storage_total_bytes as f64 / 1e9
+        )
+    } else if is_connected || t.storage_used_bytes > 0 {
         format!("{:.1} GB", t.storage_used_bytes as f64 / 1e9)
     } else {
         "—".to_string()

@@ -19,7 +19,9 @@ use podpane_core::model::{
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::client::{ContainerEngine, CreateNetworkSpec, LogOptions, PingInfo};
+use crate::client::{
+    ContainerEngine, CreateNetworkSpec, EngineHostInfo, LogOptions, PingInfo, RawContainerStat,
+};
 use crate::error::EngineError;
 use crate::transport::StreamConnector;
 
@@ -226,6 +228,11 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         })
     }
 
+    async fn engine_info(&self) -> Result<EngineHostInfo, EngineError> {
+        let value = self.get_json("/info").await?;
+        Ok(parse_engine_host_info(&value))
+    }
+
     async fn list_containers(&self, all: bool) -> Result<Vec<ContainerSummary>, EngineError> {
         let path = if all {
             "/containers/json?all=true"
@@ -323,23 +330,58 @@ impl<C: StreamConnector> ContainerEngine for HttpEngineClient<C> {
         Ok(parse_container_stats(id.as_str(), &value))
     }
 
+    async fn bulk_container_stats(&self) -> Result<Option<Vec<RawContainerStat>>, EngineError> {
+        if !matches!(
+            self.runtime_hint,
+            RuntimeKind::PodmanRootless | RuntimeKind::PodmanRootful
+        ) {
+            return Ok(None);
+        }
+        match self
+            .get_json("/v4.0.0/libpod/containers/stats?stream=false")
+            .await
+        {
+            Ok(val) => Ok(Some(parse_libpod_bulk_stats(&val))),
+            Err(_) => Ok(None),
+        }
+    }
+
     async fn container_top(
         &self,
         id: &ContainerId,
         container_name: &str,
     ) -> Result<Vec<ProcessEntry>, EngineError> {
-        let path = format!("/containers/{}/top", url_encode_segment(id.as_str()));
+        let encoded = url_encode_segment(id.as_str());
+        if matches!(
+            self.runtime_hint,
+            RuntimeKind::PodmanRootless | RuntimeKind::PodmanRootful
+        ) {
+            let libpod_path = format!("/v4.0.0/libpod/containers/{encoded}/top");
+            if let Ok(value) = self.get_json(&libpod_path).await {
+                return Ok(parse_container_top(container_name, &value));
+            }
+        }
+        let path = format!("/containers/{encoded}/top");
         let value = self.get_json(&path).await?;
         Ok(parse_container_top(container_name, &value))
     }
 
     async fn stream_events(&self, limit: Option<usize>) -> Result<Vec<EngineEvent>, EngineError> {
-        let since = current_unix_secs().saturating_sub(300);
-        let until = current_unix_secs();
-        let path = format!("/events?since={since}&until={until}");
+        let now = current_unix_secs();
+        let since = now.saturating_sub(86_400);
+        let until = now.saturating_sub(3).max(since);
+        let path = if matches!(
+            self.runtime_hint,
+            RuntimeKind::PodmanRootless | RuntimeKind::PodmanRootful
+        ) {
+            format!("/events?since={since}&until={until}&stream=false")
+        } else {
+            format!("/events?since={since}&until={until}")
+        };
         let (_, _, bytes) = self.send_request(Method::GET, &path, None).await?;
         let text = String::from_utf8_lossy(&bytes);
         let mut events: Vec<EngineEvent> = text.lines().filter_map(parse_event_line).collect();
+        events.sort_by_key(|a| std::cmp::Reverse(a.timestamp_unix));
         if let Some(max) = limit
             && events.len() > max
         {
@@ -686,6 +728,17 @@ fn parse_container_summary(val: &Value) -> Option<ContainerSummary> {
                 .or_else(|| labels.get("io.podman.compose.project"))
         })
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    summary.compose_working_dir = val
+        .get("Labels")
+        .and_then(|labels| {
+            labels
+                .get("com.docker.compose.project.working_dir")
+                .or_else(|| labels.get("io.podman.compose.project.working_dir"))
+        })
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
 
     if let Some(ports) = val.get("Ports").and_then(Value::as_array) {
@@ -1198,7 +1251,112 @@ fn parse_disk_usage(val: &Value) -> StorageBreakdown {
         });
     }
 
+    if let Some(caches) = val.get("BuildCache").and_then(Value::as_array)
+        && !caches.is_empty()
+    {
+        let size_bytes: u64 = caches
+            .iter()
+            .filter_map(|v| v.get("Size").and_then(Value::as_u64))
+            .sum();
+        let active_count = caches
+            .iter()
+            .filter(|v| v.get("InUse").and_then(Value::as_bool).unwrap_or(false))
+            .count();
+        let reclaimable_bytes: u64 = caches
+            .iter()
+            .filter(|v| !v.get("InUse").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|v| v.get("Size").and_then(Value::as_u64))
+            .sum();
+        breakdown.categories.push(DiskUsageCategory {
+            label: "Build Cache".to_string(),
+            total_count: caches.len(),
+            active_count,
+            size_bytes,
+            reclaimable_bytes,
+        });
+    }
+
     breakdown
+}
+
+pub fn parse_engine_host_info(val: &Value) -> EngineHostInfo {
+    let mem_total_bytes = val
+        .get("MemTotal")
+        .and_then(Value::as_u64)
+        .or_else(|| val.pointer("/host/memTotal").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let cpus = val
+        .get("NCPU")
+        .and_then(Value::as_u64)
+        .or_else(|| val.pointer("/host/cpus").and_then(Value::as_u64))
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    EngineHostInfo {
+        mem_total_bytes,
+        cpus,
+    }
+}
+
+pub fn parse_libpod_bulk_stats(val: &Value) -> Vec<RawContainerStat> {
+    let Some(items) = val.get("Stats").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let ts = current_unix_secs();
+    items
+        .iter()
+        .filter_map(|entry| {
+            let cid = entry
+                .get("ContainerID")
+                .or_else(|| entry.get("Id"))
+                .and_then(Value::as_str)?;
+            let cpu_percent = entry
+                .get("CPU")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let memory_bytes = entry.get("MemUsage").and_then(Value::as_u64).unwrap_or(0);
+            let pids = entry.get("PIDs").and_then(Value::as_u64).unwrap_or(0);
+            let cpu_nano = entry.get("CPUNano").and_then(Value::as_u64);
+            let system_nano = entry.get("SystemNano").and_then(Value::as_u64);
+
+            let (mut net_rx, mut net_tx) = (0_u64, 0_u64);
+            if let Some(nets) = entry.get("Network").and_then(Value::as_object) {
+                for iface in nets.values() {
+                    net_rx = net_rx.saturating_add(
+                        iface
+                            .get("RxBytes")
+                            .or_else(|| iface.get("rx_bytes"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    net_tx = net_tx.saturating_add(
+                        iface
+                            .get("TxBytes")
+                            .or_else(|| iface.get("tx_bytes"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                }
+            } else {
+                net_rx = entry.get("NetInput").and_then(Value::as_u64).unwrap_or(0);
+                net_tx = entry.get("NetOutput").and_then(Value::as_u64).unwrap_or(0);
+            }
+
+            Some(RawContainerStat {
+                sample: ContainerMetricsSample {
+                    container_id: cid.to_string(),
+                    timestamp_unix: ts,
+                    cpu_percent,
+                    memory_bytes,
+                    net_rx_bytes: net_rx,
+                    net_tx_bytes: net_tx,
+                    pids,
+                },
+                cpu_nano,
+                system_nano,
+            })
+        })
+        .collect()
 }
 
 fn parse_container_top(container_name: &str, val: &Value) -> Vec<ProcessEntry> {

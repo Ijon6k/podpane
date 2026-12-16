@@ -22,12 +22,13 @@ use podpane_core::settings::{
 use podpane_core::theme::PodpaneTheme;
 use podpane_engine::{
     ComposeAction, CreateNetworkSpec, CreatePodSpec, EngineError, EngineManager, FileEditability,
-    HostKeyPromptInfo, HostSnapshot, PodAction, PruneFilterOptions, SessionKey, SessionKind,
-    SessionMultiplexer, SshRuntimeCredentials, StaticRuntime, StaticSiteSpec, SystemdAction,
-    TopologyGraph, TopologyMode, UpdateCheckOutcome, build_compose_command,
-    build_git_clone_command, build_git_pull_rebuild_command, build_save_quadlet_path,
-    build_systemctl_command, build_topology_graph, calculate_dry_run_prune,
-    check_stack_file_editable, generate_static_dockerfile, reconstruct_run_command,
+    HostDirectoryListing, HostKeyPromptInfo, HostSnapshot, HostStackWorkspace, PodAction,
+    PruneFilterOptions, SessionKey, SessionKind, SessionMultiplexer, SshRuntimeCredentials,
+    StackFileGuardrail, StaticRuntime, StaticSiteSpec, SystemdAction, TopologyGraph, TopologyMode,
+    UpdateCheckOutcome, build_compose_command, build_git_clone_command,
+    build_git_pull_rebuild_command, build_save_quadlet_path, build_systemctl_command,
+    build_topology_graph, calculate_dry_run_prune, check_stack_file_editable, classify_stack_file,
+    generate_static_dockerfile, load_local_stack_workspace, reconstruct_run_command,
 };
 use podpane_platform::AppPaths;
 use podpane_platform::discovery::discover_local_hosts;
@@ -365,6 +366,113 @@ pub enum StackSourceKind {
     RemoteSsh,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeStackTemplate {
+    MinimalService,
+    WebPostgres,
+    NginxProxy,
+    EmptyCompose,
+}
+
+impl ComposeStackTemplate {
+    pub const ALL: [Self; 4] = [
+        Self::MinimalService,
+        Self::WebPostgres,
+        Self::NginxProxy,
+        Self::EmptyCompose,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MinimalService => "Minimal Service",
+            Self::WebPostgres => "Web + Postgres",
+            Self::NginxProxy => "Nginx Reverse Proxy",
+            Self::EmptyCompose => "Empty Compose + .env",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::MinimalService => "Single HTTP container with .env port binding",
+            Self::WebPostgres => "App service + PostgreSQL 17 with persistent volume",
+            Self::NginxProxy => "Nginx Alpine serving custom nginx.conf + .env",
+            Self::EmptyCompose => "Clean compose.yml skeleton and .env variables",
+        }
+    }
+
+    pub fn scaffold_files(self, stack_name: &str) -> Vec<(String, String)> {
+        let safe_name = stack_name.trim();
+        match self {
+            Self::MinimalService => vec![
+                (
+                    "compose.yml".to_string(),
+                    format!(
+                        "services:\n  {safe_name}:\n    image: nginx:1.27-alpine\n    container_name: {safe_name}\n    restart: unless-stopped\n    ports:\n      - \"${{APP_PORT:-8080}}:80\"\n    env_file:\n      - .env\n"
+                    ),
+                ),
+                (
+                    ".env".to_string(),
+                    "APP_PORT=8080\nTZ=UTC\n".to_string(),
+                ),
+                (
+                    "README.md".to_string(),
+                    format!(
+                        "# {safe_name}\n\nMinimal Compose service managed by Podpane.\n\n## Environment Variables\n\n```env\nAPP_PORT=8080\nTZ=UTC\n```\n"
+                    ),
+                ),
+            ],
+            Self::WebPostgres => vec![
+                (
+                    "compose.yml".to_string(),
+                    format!(
+                        "services:\n  {safe_name}-app:\n    image: nginx:1.27-alpine\n    container_name: {safe_name}-app\n    restart: unless-stopped\n    ports:\n      - \"${{APP_PORT:-8080}}:80\"\n    env_file:\n      - .env\n    depends_on:\n      - {safe_name}-db\n\n  {safe_name}-db:\n    image: postgres:17-alpine\n    container_name: {safe_name}-db\n    restart: unless-stopped\n    env_file:\n      - .env\n    volumes:\n      - pg_data:/var/lib/postgresql/data\n\nvolumes:\n  pg_data: {{}}\n"
+                    ),
+                ),
+                (
+                    ".env".to_string(),
+                    format!(
+                        "APP_PORT=8080\nPOSTGRES_USER=app\nPOSTGRES_PASSWORD=change-me-local\nPOSTGRES_DB={safe_name}\n"
+                    ),
+                ),
+                (
+                    "README.md".to_string(),
+                    format!(
+                        "# {safe_name}\n\nApplication service paired with PostgreSQL 17 and persistent volume `pg_data`.\n\nUpdate `POSTGRES_PASSWORD` in `.env` before deploying.\n"
+                    ),
+                ),
+            ],
+            Self::NginxProxy => vec![
+                (
+                    "compose.yml".to_string(),
+                    format!(
+                        "services:\n  {safe_name}-proxy:\n    image: nginx:1.27-alpine\n    container_name: {safe_name}-proxy\n    restart: unless-stopped\n    ports:\n      - \"${{HTTP_PORT:-8080}}:80\"\n    volumes:\n      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro\n    env_file:\n      - .env\n"
+                    ),
+                ),
+                (".env".to_string(), "HTTP_PORT=8080\n".to_string()),
+                (
+                    "nginx.conf".to_string(),
+                    "server {\n    listen 80;\n    server_name _;\n\n    location / {\n        return 200 'Podpane Nginx stack ready\\n';\n        add_header Content-Type text/plain;\n    }\n}\n".to_string(),
+                ),
+                (
+                    "README.md".to_string(),
+                    format!("# {safe_name}\n\nNginx reverse proxy stack with mounted `nginx.conf`.\n"),
+                ),
+            ],
+            Self::EmptyCompose => vec![
+                (
+                    "compose.yml".to_string(),
+                    "services:\n  app:\n    image: alpine:3.20\n    command: [\"sleep\", \"infinity\"]\n    env_file:\n      - .env\n".to_string(),
+                ),
+                (".env".to_string(), "# Key=Value environment variables\n".to_string()),
+                (
+                    "README.md".to_string(),
+                    format!("# {safe_name}\n\nCompose stack workspace.\n"),
+                ),
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackFileItem {
     pub path: String,
@@ -372,6 +480,31 @@ pub struct StackFileItem {
     pub content: String,
     pub is_binary: bool,
     pub modified: bool,
+}
+
+impl StackFileItem {
+    pub fn guardrail_badge(&self) -> Option<&'static str> {
+        let g = classify_stack_file(
+            &self.path,
+            self.size_bytes as u64,
+            if self.is_binary {
+                None
+            } else {
+                Some(self.content.as_bytes())
+            },
+        );
+        if let Some(label) = g.badge_label() {
+            Some(label)
+        } else if self.is_binary {
+            Some("binary")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.is_binary || self.guardrail_badge().is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,6 +560,8 @@ pub enum ActiveOverlay {
     PortForwardPopover,
     ConfirmAction,
     CloneGitRepo,
+    BrowseHostFolder,
+    NewComposeStack,
     DryRunPrune,
     ImportThemeJson,
     CrashReport,
@@ -530,7 +665,17 @@ pub struct AppState {
     pub stack_folders: Vec<StackFolderItem>,
     pub selected_stack_folder: Option<String>,
     pub selected_stack_file: Option<String>,
+    pub open_stack_tabs: Vec<String>,
     pub stack_readme_raw_mode: bool,
+    pub compose_new_file_open: bool,
+    pub compose_busy_message: Option<String>,
+    pub host_browser_listing: Option<HostDirectoryListing>,
+    pub host_browser_loading: bool,
+    pub host_browser_error: Option<String>,
+    pub host_browser_pick_parent_for_new_stack: bool,
+    pub host_browser_mkdir_open: bool,
+    pub new_stack_template: ComposeStackTemplate,
+    pub new_stack_error: Option<String>,
     pub container_builder_mode: ContainerBuilderMode,
     pub builder_name: String,
     pub builder_image: String,
@@ -701,7 +846,17 @@ impl AppState {
             stack_folders: Vec::new(),
             selected_stack_folder: None,
             selected_stack_file: None,
+            open_stack_tabs: Vec::new(),
             stack_readme_raw_mode: false,
+            compose_new_file_open: false,
+            compose_busy_message: None,
+            host_browser_listing: None,
+            host_browser_loading: false,
+            host_browser_error: None,
+            host_browser_pick_parent_for_new_stack: false,
+            host_browser_mkdir_open: false,
+            new_stack_template: ComposeStackTemplate::MinimalService,
+            new_stack_error: None,
             container_builder_mode: ContainerBuilderMode::Form,
             builder_name: "app-worker".to_string(),
             builder_image: "ghcr.io/podpane/api:1.4.2".to_string(),
@@ -1026,6 +1181,7 @@ impl AppState {
         self.active_diagnostic = snapshot.diagnostic.clone();
 
         let mut grouped: BTreeMap<String, (usize, usize, f64, bool)> = BTreeMap::new();
+        let mut discovered_dirs: BTreeMap<String, (String, usize, usize)> = BTreeMap::new();
         let mut alerts = Vec::new();
 
         for container in &snapshot.containers {
@@ -1036,10 +1192,24 @@ impl AppState {
             let entry = grouped.entry(group_name).or_insert((0, 0, 0.0, true));
             entry.1 += 1;
             entry.2 += container.cpu_percent;
-            if matches!(container.state, ContainerState::Running) {
+            let is_running = matches!(container.state, ContainerState::Running);
+            if is_running {
                 entry.0 += 1;
             } else {
                 entry.3 = false;
+            }
+
+            if let (Some(stack_name), Some(work_dir)) = (
+                container.stack.as_ref(),
+                container.compose_working_dir.as_ref(),
+            ) {
+                let d_entry = discovered_dirs
+                    .entry(stack_name.clone())
+                    .or_insert_with(|| (work_dir.clone(), 0, 0));
+                d_entry.2 += 1;
+                if is_running {
+                    d_entry.1 += 1;
+                }
             }
 
             if let ContainerState::Exited {
@@ -1080,6 +1250,33 @@ impl AppState {
             .collect();
         self.attention_items = alerts;
         self.anomaly_count = self.attention_items.len();
+
+        let default_source = if self.active_host().is_some_and(HostProfile::is_remote_ssh) {
+            StackSourceKind::RemoteSsh
+        } else {
+            StackSourceKind::LocalFolder
+        };
+        for (stack_name, (work_dir, running, _total)) in discovered_dirs {
+            if let Some(existing) = self
+                .stack_folders
+                .iter_mut()
+                .find(|f| f.directory == work_dir || f.name == stack_name)
+            {
+                existing.running = running > 0;
+                if existing.directory.is_empty() {
+                    existing.directory = work_dir;
+                }
+            } else {
+                self.stack_folders.push(StackFolderItem {
+                    name: stack_name,
+                    directory: work_dir,
+                    branch: None,
+                    source_kind: default_source,
+                    files: Vec::new(),
+                    running: running > 0,
+                });
+            }
+        }
 
         let cpu_sample = (self.telemetry.cpu_percent as f32 / 100.0).clamp(0.0, 1.0);
         if self.cpu_history.len() >= 16 {
@@ -1963,54 +2160,151 @@ impl AppState {
     }
 
     pub fn add_local_stack_folder(&mut self, dir: PathBuf) {
-        let folder_name = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("local-stack")
-            .to_string();
-        let mut files = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
+        let dir_str = dir.display().to_string();
+        match load_local_stack_workspace(&dir_str) {
+            Ok(ws) => {
+                self.apply_host_stack_workspace(ws, StackSourceKind::LocalFolder);
+                self.status_notice = Some(format!("Opened local stack folder {dir_str}"));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed to open folder {dir_str}: {err}"));
+            }
+        }
+    }
+
+    pub fn apply_host_stack_workspace(
+        &mut self,
+        ws: HostStackWorkspace,
+        source_kind: StackSourceKind,
+    ) {
+        let files: Vec<StackFileItem> = ws
+            .files
+            .into_iter()
+            .map(|f| StackFileItem {
+                path: f.name,
+                size_bytes: f.size_bytes,
+                content: f.content,
+                is_binary: f.guardrail != StackFileGuardrail::Allowed,
+                modified: false,
+            })
+            .collect();
+
+        let (running_cnt, _) = self
+            .containers
+            .iter()
+            .fold((0_usize, 0_usize), |(r, t), c| {
+                let matches_stack = c.compose_working_dir.as_deref() == Some(ws.directory.as_str())
+                    || c.stack.as_deref() == Some(ws.name.as_str());
+                if matches_stack {
+                    (
+                        r + usize::from(matches!(c.state, ContainerState::Running)),
+                        t + 1,
+                    )
+                } else {
+                    (r, t)
                 }
-                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let is_binary = check_stack_file_editable(&bytes) != FileEditability::Editable;
-                    let content = if is_binary {
-                        String::new()
-                    } else {
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    };
-                    files.push(StackFileItem {
-                        path: fname.to_string(),
-                        size_bytes: bytes.len(),
-                        content,
-                        is_binary,
-                        modified: false,
-                    });
+            });
+
+        let open_tabs: Vec<String> = files
+            .iter()
+            .filter(|f| !f.is_blocked())
+            .take(3)
+            .map(|f| f.path.clone())
+            .collect();
+        let primary_file = open_tabs
+            .first()
+            .cloned()
+            .or_else(|| files.first().map(|f| f.path.clone()));
+
+        let folder_name = ws.name.clone();
+        let item = StackFolderItem {
+            name: folder_name.clone(),
+            directory: ws.directory.clone(),
+            branch: ws.branch,
+            source_kind,
+            files,
+            running: running_cnt > 0,
+        };
+
+        if let Some(existing_idx) = self
+            .stack_folders
+            .iter()
+            .position(|s| s.directory == ws.directory || s.name == folder_name)
+        {
+            self.stack_folders[existing_idx] = item;
+        } else {
+            self.stack_folders.insert(0, item);
+        }
+        self.selected_stack_folder = Some(folder_name);
+        self.open_stack_tabs = open_tabs;
+        self.selected_stack_file = primary_file;
+        self.compose_new_file_open = false;
+        self.compose_busy_message = None;
+    }
+
+    pub fn select_stack_folder_in_ui(&mut self, folder_name: &str) {
+        if let Some(folder) = self.stack_folders.iter().find(|f| f.name == folder_name) {
+            let tabs: Vec<String> = folder
+                .files
+                .iter()
+                .filter(|f| !f.is_blocked())
+                .take(3)
+                .map(|f| f.path.clone())
+                .collect();
+            let first = tabs
+                .first()
+                .cloned()
+                .or_else(|| folder.files.first().map(|f| f.path.clone()));
+            self.selected_stack_folder = Some(folder_name.to_string());
+            self.open_stack_tabs = tabs;
+            self.selected_stack_file = first;
+            self.compose_new_file_open = false;
+        }
+    }
+
+    pub fn open_stack_file_tab(&mut self, file_path: &str) {
+        if !self.open_stack_tabs.iter().any(|t| t == file_path) {
+            self.open_stack_tabs.push(file_path.to_string());
+        }
+        self.selected_stack_file = Some(file_path.to_string());
+    }
+
+    pub fn close_stack_file_tab(&mut self, file_path: &str) {
+        self.open_stack_tabs.retain(|t| t != file_path);
+        if self.selected_stack_file.as_deref() == Some(file_path) {
+            self.selected_stack_file = self.open_stack_tabs.first().cloned();
+        }
+    }
+
+    pub fn active_stack_file(&self) -> Option<&StackFileItem> {
+        let folder = self
+            .selected_stack_folder
+            .as_ref()
+            .and_then(|name| self.stack_folders.iter().find(|s| &s.name == name))?;
+        self.selected_stack_file
+            .as_ref()
+            .and_then(|path| folder.files.iter().find(|f| &f.path == path))
+            .or_else(|| folder.files.first())
+    }
+
+    pub fn stack_workload_counts(&self, folder: &StackFolderItem) -> (usize, usize) {
+        let (mut running, mut total) = (0_usize, 0_usize);
+        for c in &self.containers {
+            let matches_dir = !folder.directory.is_empty()
+                && c.compose_working_dir.as_deref() == Some(folder.directory.as_str());
+            let matches_name = c.stack.as_deref() == Some(folder.name.as_str());
+            if matches_dir || matches_name {
+                total += 1;
+                if matches!(c.state, ContainerState::Running) {
+                    running += 1;
                 }
             }
         }
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        let first_file = files.first().map(|f| f.path.clone());
-        let item = StackFolderItem {
-            name: folder_name.clone(),
-            directory: dir.display().to_string(),
-            branch: None,
-            source_kind: StackSourceKind::LocalFolder,
-            files,
-            running: false,
-        };
-        self.stack_folders.retain(|s| s.name != folder_name);
-        self.stack_folders.insert(0, item);
-        self.selected_stack_folder = Some(folder_name);
-        self.selected_stack_file = first_file;
-        self.status_notice = Some(format!("Opened local stack folder {}", dir.display()));
+        if total == 0 && folder.running {
+            (1, 1)
+        } else {
+            (running, total)
+        }
     }
 
     fn execute_connected_command(

@@ -19,6 +19,19 @@ pub struct PingInfo {
     pub rtt_ms: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineHostInfo {
+    pub mem_total_bytes: u64,
+    pub cpus: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawContainerStat {
+    pub sample: ContainerMetricsSample,
+    pub cpu_nano: Option<u64>,
+    pub system_nano: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogOptions {
     pub tail: usize,
@@ -56,6 +69,7 @@ pub struct CreateNetworkSpec {
 #[async_trait]
 pub trait ContainerEngine: Send + Sync + std::fmt::Debug {
     async fn ping(&self) -> Result<PingInfo, EngineError>;
+    async fn engine_info(&self) -> Result<EngineHostInfo, EngineError>;
     async fn list_containers(&self, all: bool) -> Result<Vec<ContainerSummary>, EngineError>;
     async fn inspect_container(&self, id: &ContainerId) -> Result<ContainerInspect, EngineError>;
     async fn container_changes(
@@ -85,6 +99,9 @@ pub trait ContainerEngine: Send + Sync + std::fmt::Debug {
         &self,
         id: &ContainerId,
     ) -> Result<ContainerMetricsSample, EngineError>;
+    async fn bulk_container_stats(&self) -> Result<Option<Vec<RawContainerStat>>, EngineError> {
+        Ok(None)
+    }
     async fn container_top(
         &self,
         id: &ContainerId,
@@ -188,6 +205,11 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
         self.inner.ping().await
     }
 
+    async fn engine_info(&self) -> Result<EngineHostInfo, EngineError> {
+        self.authorize(EngineOperation::Inspect)?;
+        self.inner.engine_info().await
+    }
+
     async fn list_containers(&self, all: bool) -> Result<Vec<ContainerSummary>, EngineError> {
         self.authorize(EngineOperation::ListResources)?;
         self.inner.list_containers(all).await
@@ -255,6 +277,11 @@ impl<E: ContainerEngine> ContainerEngine for GuardedEngine<E> {
     ) -> Result<ContainerMetricsSample, EngineError> {
         self.authorize(EngineOperation::StreamStats)?;
         self.inner.container_stats(id).await
+    }
+
+    async fn bulk_container_stats(&self) -> Result<Option<Vec<RawContainerStat>>, EngineError> {
+        self.authorize(EngineOperation::StreamStats)?;
+        self.inner.bulk_container_stats().await
     }
 
     async fn container_top(

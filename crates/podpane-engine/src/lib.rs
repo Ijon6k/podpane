@@ -4,6 +4,7 @@ pub mod client;
 pub mod deploy;
 pub mod doctor;
 pub mod error;
+pub mod host_fs;
 pub mod http_engine;
 pub mod manager;
 pub mod podman;
@@ -13,8 +14,8 @@ pub mod transport;
 pub mod updater;
 
 pub use client::{
-    ContainerEngine, CreateNetworkSpec, ExecResult, GuardedEngine, LogOptions, PingInfo,
-    reconstruct_run_command, ssh_port_forward_command,
+    ContainerEngine, CreateNetworkSpec, EngineHostInfo, ExecResult, GuardedEngine, LogOptions,
+    PingInfo, RawContainerStat, reconstruct_run_command, ssh_port_forward_command,
 };
 pub use deploy::{
     ComposeAction, FileEditability, MAX_EDITABLE_FILE_BYTES, MAX_ZIP_BYTES, MAX_ZIP_FILES,
@@ -26,6 +27,17 @@ pub use deploy::{
 };
 pub use doctor::diagnose_error;
 pub use error::EngineError;
+pub use host_fs::{
+    HostDirEntry, HostDirectoryListing, HostFileMeta, HostStackWorkspace, HostWorkspaceFile,
+    LinuxHostMetricsSample, MAX_DIR_ENTRIES, MAX_STACK_TEXT_FILE_BYTES, StackFileGuardrail,
+    browse_local_directory, build_browse_dir_script, build_create_stack_script,
+    build_linux_host_metrics_script, build_load_workspace_script, build_write_file_script,
+    classify_stack_file, collect_importable_local_stack_files, cpu_percent_from_ticks,
+    create_local_stack_directory, is_allowed_stack_text_file, load_local_stack_workspace,
+    parse_browse_dir_output, parse_linux_host_metrics_output, parse_load_workspace_output,
+    parse_proc_stat_cpu_line, posix_join, posix_parent_path, validate_host_dir_path,
+    validate_stack_file_name, write_local_stack_file,
+};
 pub use http_engine::{HttpEngineClient, demux_docker_logs, parse_event_line};
 pub use manager::{EngineBackend, EngineManager, HostKeyPromptInfo, HostSnapshot};
 pub use podman::{

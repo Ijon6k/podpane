@@ -139,38 +139,8 @@ pub fn render_clone_git_modal(
                             PaneButton::new("clone-git-submit", "Clone & Detect Stack")
                                 .primary()
                                 .icon(IconName::Download)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let url = this.git_url_input.read(cx).value().trim().to_string();
-                                    let branch =
-                                        this.git_branch_input.read(cx).value().trim().to_string();
-                                    let target = this
-                                        .git_target_dir_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_string();
-                                    let final_url = if url.is_empty() {
-                                        "https://github.com/podpane/example-stack.git".to_string()
-                                    } else {
-                                        url
-                                    };
-                                    let final_target = if target.is_empty() {
-                                        "/srv/stacks/cloned-stack".to_string()
-                                    } else {
-                                        target
-                                    };
-                                    this.state.update(cx, |s, _| {
-                                        s.clone_git_stack(
-                                            &final_url,
-                                            if branch.is_empty() {
-                                                None
-                                            } else {
-                                                Some(branch.as_str())
-                                            },
-                                            &final_target,
-                                        );
-                                    });
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.trigger_clone_git_stack(window, cx);
                                 })),
                         ),
                 ),

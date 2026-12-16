@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt as _, div, px,
@@ -104,6 +105,53 @@ pub fn render_storage_prune(
                             cx,
                         )),
                 )
+                .when(state.storage_breakdown.host_total_bytes > 0, |card| {
+                    let host_total = state.storage_breakdown.host_total_bytes;
+                    let host_free = state.storage_breakdown.host_free_bytes;
+                    let host_used = host_total.saturating_sub(host_free);
+                    let used_pct = ((host_used as f64 / host_total as f64) * 100.0).clamp(0.0, 100.0);
+                    card.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(tokens.radius_control)
+                            .bg(tokens.bg_control)
+                            .border_1()
+                            .border_color(tokens.line_hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_primary)
+                                            .child("Host / WSL2 Virtual Disk"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(11.0))
+                                            .text_color(tokens.text_muted)
+                                            .child(format!(
+                                                "{} used of {} ({:.1}%)",
+                                                format_bytes(host_used),
+                                                format_bytes(host_total),
+                                                used_pct
+                                            )),
+                                    ),
+                            )
+                            .child(StatusBadge::new(
+                                format!("{} free", format_bytes(host_free)),
+                                BadgeTone::Green,
+                            )),
+                    )
+                })
                 .child(if state.storage_breakdown.categories.is_empty() {
                     EmptyState::new(
                         IconName::HardDrive,

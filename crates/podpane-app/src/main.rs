@@ -46,7 +46,10 @@ fn main() -> Result<()> {
                         state.load_dev_fixtures();
                     });
                     #[cfg(not(feature = "dev-fixtures"))]
-                    app_root.trigger_host_refresh(cx);
+                    {
+                        app_root.trigger_host_refresh(cx);
+                        app_root.start_live_telemetry_loop(cx);
+                    }
                 });
                 root
             })
