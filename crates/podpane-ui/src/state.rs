@@ -1,21 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use podpane_core::cli_import::parse_run_command;
 use podpane_core::model::{
-    ContainerId, ContainerInspect, ContainerState, ContainerSummary, DiagnosticError, HostId,
-    HostProfile, HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect, ImageLayer,
-    ImageSummary, LingerStatus, NetworkDriver, NetworkId, NetworkSummary, PodId, PodSummary,
-    QuadletKind, QuadletUnit, RuntimeKind, SystemdActiveState, SystemdScope, VolumeFileKind,
-    VolumeFileNode, VolumeSummary, WritableDiffEntry, WritableDiffKind,
+    ContainerId, ContainerInspect, ContainerState, ContainerSummary, DiagnosticError, EngineEvent,
+    HostId, HostProfile, HostStatus, HostTelemetry, HostTransport, ImageId, ImageInspect,
+    ImageLayer, ImageSummary, LingerStatus, NetworkDriver, NetworkId, NetworkSummary, PodId,
+    PodSummary, ProcessEntry, PruneDryRunPlan, QuadletKind, QuadletUnit, RuntimeKind,
+    StorageBreakdown, SystemdActiveState, SystemdScope, VolumeFileKind, VolumeFileNode,
+    VolumeSummary, WritableDiffEntry, WritableDiffKind,
 };
 use podpane_core::quadlet::{
     QuadletSpec, generate_quadlet_ini, parse_quadlet_ini, quadlet_to_systemd_service,
 };
-use podpane_core::safety::WriteLockMode;
+use podpane_core::safety::{WriteLockGuard, WriteLockMode};
 use podpane_engine::{
-    CreateNetworkSpec, CreatePodSpec, EngineError, EngineManager, HostKeyPromptInfo, HostSnapshot,
-    PodAction, SessionKey, SessionKind, SessionMultiplexer, SystemdAction, build_save_quadlet_path,
-    build_systemctl_command, diagnose_error, reconstruct_run_command,
+    ComposeAction, CreateNetworkSpec, CreatePodSpec, EngineError, EngineManager, FileEditability,
+    HostKeyPromptInfo, HostSnapshot, PodAction, PruneFilterOptions, SessionKey, SessionKind,
+    SessionMultiplexer, StaticRuntime, StaticSiteSpec, SystemdAction, TopologyGraph, TopologyMode,
+    build_compose_command, build_git_clone_command, build_git_pull_rebuild_command,
+    build_save_quadlet_path, build_systemctl_command, build_topology_graph,
+    calculate_dry_run_prune, check_stack_file_editable, diagnose_error, generate_static_dockerfile,
+    reconstruct_run_command,
 };
 use podpane_platform::discovery::discover_local_hosts;
 
@@ -205,11 +211,11 @@ pub enum ContainerSortField {
 impl ContainerSortField {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CpuDesc => "CPU ↓",
-            Self::MemoryDesc => "Memory ↓",
-            Self::NameAsc => "Name A–Z",
+            Self::CpuDesc => "CPU â†“",
+            Self::MemoryDesc => "Memory â†“",
+            Self::NameAsc => "Name Aâ€“Z",
             Self::Status => "Status",
-            Self::CreatedDesc => "Created ↓",
+            Self::CreatedDesc => "Created â†“",
         }
     }
 
@@ -255,9 +261,9 @@ pub enum ImageSortField {
 impl ImageSortField {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::SizeDesc => "Size ↓",
-            Self::CreatedDesc => "Created ↓",
-            Self::NameAsc => "Name A–Z",
+            Self::SizeDesc => "Size â†“",
+            Self::CreatedDesc => "Created â†“",
+            Self::NameAsc => "Name Aâ€“Z",
         }
     }
 
@@ -305,8 +311,75 @@ pub enum QuadletInspectorTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeploySubTab {
+    Compose,
+    ContainerBuilder,
     PodKube,
     NewQuadlet,
+    BuildZip,
+    FromCli,
+    Secrets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitoringSubTab {
+    Workloads,
+    StoragePrune,
+    Processes,
+    Events,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsWindow {
+    Min5,
+    Min15,
+    Hour1,
+    Hour24,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageScale {
+    Absolute,
+    Percent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerBuilderMode {
+    Form,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackSourceKind {
+    LocalFolder,
+    GitRepo,
+    RemoteSsh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackFileItem {
+    pub path: String,
+    pub size_bytes: usize,
+    pub content: String,
+    pub is_binary: bool,
+    pub modified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackFolderItem {
+    pub name: String,
+    pub directory: String,
+    pub branch: Option<String>,
+    pub source_kind: StackSourceKind,
+    pub files: Vec<StackFileItem>,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSecretItem {
+    pub name: String,
+    pub driver: String,
+    pub created_label: String,
+    pub in_use_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,6 +409,8 @@ pub enum ActiveOverlay {
     CreatePod,
     PortForwardPopover,
     ConfirmAction,
+    CloneGitRepo,
+    DryRunPrune,
 }
 
 #[derive(Debug, Clone)]
@@ -424,6 +499,44 @@ pub struct AppState {
     pub new_quadlet_spec: QuadletSpec,
     pub new_quadlet_scope: SystemdScope,
     pub exported_kube_yaml: Option<String>,
+    pub stack_folders: Vec<StackFolderItem>,
+    pub selected_stack_folder: Option<String>,
+    pub selected_stack_file: Option<String>,
+    pub stack_readme_raw_mode: bool,
+    pub container_builder_mode: ContainerBuilderMode,
+    pub builder_name: String,
+    pub builder_image: String,
+    pub builder_ports: String,
+    pub builder_env: String,
+    pub builder_volumes: String,
+    pub builder_network: String,
+    pub builder_restart: String,
+    pub cli_import_input: String,
+    pub cli_import_compose_preview: String,
+    pub cli_import_error: Option<String>,
+    pub zip_archive_name: Option<String>,
+    pub zip_runtime: StaticRuntime,
+    pub zip_app_port: u16,
+    pub zip_spa_fallback: bool,
+    pub zip_dockerfile_preview: String,
+    pub host_secrets: Vec<HostSecretItem>,
+    pub new_secret_name: String,
+    pub new_secret_value: String,
+    pub monitoring_sub_tab: MonitoringSubTab,
+    pub metrics_window: MetricsWindow,
+    pub storage_scale: StorageScale,
+    pub storage_breakdown: StorageBreakdown,
+    pub prune_options: PruneFilterOptions,
+    pub dry_run_prune_plan: Option<PruneDryRunPlan>,
+    pub top_processes: Vec<ProcessEntry>,
+    pub process_filter: String,
+    pub engine_events: Vec<EngineEvent>,
+    pub event_type_filter: String,
+    pub topology_mode: TopologyMode,
+    pub topology_zoom: f32,
+    pub topology_pan_x: f32,
+    pub topology_pan_y: f32,
+    pub selected_topology_node: Option<String>,
 }
 
 impl Default for AppState {
@@ -526,12 +639,50 @@ impl AppState {
             quadlet_generated: BTreeMap::new(),
             journal_lines: Vec::new(),
             journal_severity_filter: "all".to_string(),
-            deploy_sub_tab: DeploySubTab::PodKube,
+            deploy_sub_tab: DeploySubTab::Compose,
             kube_yaml_text: DEFAULT_KUBE_YAML.to_string(),
             kube_replace: false,
             new_quadlet_spec: QuadletSpec::default(),
             new_quadlet_scope: SystemdScope::UserRootless,
             exported_kube_yaml: None,
+            stack_folders: Vec::new(),
+            selected_stack_folder: None,
+            selected_stack_file: None,
+            stack_readme_raw_mode: false,
+            container_builder_mode: ContainerBuilderMode::Form,
+            builder_name: "app-worker".to_string(),
+            builder_image: "ghcr.io/podpane/api:1.4.2".to_string(),
+            builder_ports: "8080:8080".to_string(),
+            builder_env: "RUST_LOG=info".to_string(),
+            builder_volumes: "app-data:/data".to_string(),
+            builder_network: "web-net".to_string(),
+            builder_restart: "unless-stopped".to_string(),
+            cli_import_input: "docker run -d --name api-server -p 8080:8080 -e NODE_ENV=production -v app-data:/data ghcr.io/podpane/api:1.4.2".to_string(),
+            cli_import_compose_preview: String::new(),
+            cli_import_error: None,
+            zip_archive_name: None,
+            zip_runtime: StaticRuntime::NginxAlpine,
+            zip_app_port: 8080,
+            zip_spa_fallback: true,
+            zip_dockerfile_preview: generate_static_dockerfile(&StaticSiteSpec::default()),
+            host_secrets: Vec::new(),
+            new_secret_name: String::new(),
+            new_secret_value: String::new(),
+            monitoring_sub_tab: MonitoringSubTab::Workloads,
+            metrics_window: MetricsWindow::Min15,
+            storage_scale: StorageScale::Absolute,
+            storage_breakdown: StorageBreakdown::default(),
+            prune_options: PruneFilterOptions::default(),
+            dry_run_prune_plan: None,
+            top_processes: Vec::new(),
+            process_filter: String::new(),
+            engine_events: Vec::new(),
+            event_type_filter: "all".to_string(),
+            topology_mode: TopologyMode::Compose,
+            topology_zoom: 1.0,
+            topology_pan_x: 0.0,
+            topology_pan_y: 0.0,
+            selected_topology_node: None,
         }
     }
 
@@ -778,7 +929,7 @@ impl AppState {
                 cpu_text: if running > 0 {
                     format!("{cpu:.1}%")
                 } else {
-                    "—".to_string()
+                    "â€”".to_string()
                 },
             })
             .collect();
@@ -1503,10 +1654,342 @@ impl AppState {
         }
     }
 
+    pub fn host_snapshot(&self) -> HostSnapshot {
+        let active = self.active_host();
+        HostSnapshot {
+            host_id: self
+                .active_host_id
+                .clone()
+                .unwrap_or_else(|| HostId::new("local")),
+            status: active.map_or(HostStatus::Stopped, |h| h.status.clone()),
+            runtime: active.map_or(RuntimeKind::Docker, |h| h.runtime),
+            runtime_version: active.and_then(|h| h.runtime_version.clone()),
+            containers: self.containers.clone(),
+            images: self.images.clone(),
+            volumes: self.volumes.clone(),
+            networks: self.networks.clone(),
+            pods: self.pods.clone(),
+            quadlets: self.quadlets.clone(),
+            linger_status: self.linger_status,
+            telemetry: self.telemetry.clone(),
+            diagnostic: self.active_diagnostic.clone(),
+        }
+    }
+
+    fn current_host_alias_and_runtime(&self) -> (String, RuntimeKind) {
+        self.active_host().map_or_else(
+            || ("local".to_string(), RuntimeKind::Docker),
+            |h| (h.label.clone(), h.runtime),
+        )
+    }
+
+    pub fn parse_cli_import(&mut self, command: &str) {
+        self.cli_import_input = command.to_string();
+        match parse_run_command(command) {
+            Ok(spec) => {
+                self.cli_import_compose_preview = spec.to_compose_yaml();
+                self.cli_import_error = None;
+                self.status_notice = Some("Converted CLI command to Compose YAML".to_string());
+            }
+            Err(err) => {
+                self.cli_import_compose_preview.clear();
+                self.cli_import_error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn import_cli_into_builder(&mut self) {
+        if let Ok(spec) = parse_run_command(&self.cli_import_input) {
+            self.builder_name = spec.container_name.unwrap_or(spec.service_name);
+            self.builder_image = spec.image;
+            self.builder_ports = spec.ports.join(", ");
+            self.builder_env = spec
+                .env
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.builder_volumes = spec.volumes.join("\n");
+            if let Some(net) = spec.networks.into_iter().next() {
+                self.builder_network = net;
+            }
+            if let Some(restart) = spec.restart {
+                self.builder_restart = restart;
+            }
+            self.deploy_sub_tab = DeploySubTab::ContainerBuilder;
+            self.status_notice = Some("Populated Container Builder from CLI command".to_string());
+        }
+    }
+
+    pub fn deploy_compose_stack(&mut self, action: ComposeAction) {
+        let Some(stack_name) = self.selected_stack_folder.clone() else {
+            self.status_notice = Some("Select a stack folder first".to_string());
+            return;
+        };
+        let Some(folder) = self
+            .stack_folders
+            .iter()
+            .find(|s| s.name == stack_name)
+            .cloned()
+        else {
+            return;
+        };
+        let (alias, runtime) = self.current_host_alias_and_runtime();
+        let guard = WriteLockGuard::new(self.write_lock);
+        match build_compose_command(
+            guard,
+            &alias,
+            runtime,
+            &folder.directory,
+            &folder.name,
+            action,
+        ) {
+            Ok(cmd) => {
+                if let Some(target) = self.stack_folders.iter_mut().find(|s| s.name == stack_name) {
+                    match action {
+                        ComposeAction::Up | ComposeAction::Restart => target.running = true,
+                        ComposeAction::Down => target.running = false,
+                        _ => {}
+                    }
+                }
+                self.status_notice = Some(format!("Prepared: {cmd}"));
+            }
+            Err(EngineError::WriteLocked { .. }) => {
+                self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn clone_git_stack(&mut self, repo_url: &str, branch: Option<&str>, target_dir: &str) {
+        let (alias, _) = self.current_host_alias_and_runtime();
+        let guard = WriteLockGuard::new(self.write_lock);
+        match build_git_clone_command(guard, &alias, repo_url, branch, target_dir) {
+            Ok(cmd) => {
+                let stack_name = repo_url
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("cloned-stack")
+                    .trim_end_matches(".git")
+                    .to_string();
+                let item = StackFolderItem {
+                    name: stack_name.clone(),
+                    directory: target_dir.trim().to_string(),
+                    branch: branch
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    source_kind: StackSourceKind::GitRepo,
+                    files: vec![StackFileItem {
+                        path: "compose.yaml".to_string(),
+                        size_bytes: 184,
+                        content: "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\n".to_string(),
+                        is_binary: false,
+                        modified: false,
+                    }],
+                    running: false,
+                };
+                self.stack_folders.insert(0, item);
+                self.selected_stack_folder = Some(stack_name);
+                self.selected_stack_file = Some("compose.yaml".to_string());
+                self.active_overlay = ActiveOverlay::None;
+                self.status_notice = Some(format!("Cloned stack cleanly ({cmd})"));
+            }
+            Err(EngineError::WriteLocked { .. }) => {
+                self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn pull_rebuild_stack(&mut self) {
+        let Some(stack_name) = self.selected_stack_folder.clone() else {
+            return;
+        };
+        let Some(folder) = self
+            .stack_folders
+            .iter()
+            .find(|s| s.name == stack_name)
+            .cloned()
+        else {
+            return;
+        };
+        let (alias, runtime) = self.current_host_alias_and_runtime();
+        let guard = WriteLockGuard::new(self.write_lock);
+        match build_git_pull_rebuild_command(
+            guard,
+            &alias,
+            runtime,
+            &folder.directory,
+            folder.branch.as_deref(),
+            &folder.name,
+        ) {
+            Ok(cmd) => {
+                self.status_notice = Some(format!("Pull & rebuild prepared: {cmd}"));
+            }
+            Err(EngineError::WriteLocked { .. }) => {
+                self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn save_selected_stack_file(&mut self, content: String) {
+        if self.write_lock == WriteLockMode::ReadOnly {
+            self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            return;
+        }
+        match check_stack_file_editable(content.as_bytes()) {
+            FileEditability::Editable => {
+                if let (Some(stack_name), Some(file_path)) =
+                    (&self.selected_stack_folder, &self.selected_stack_file)
+                    && let Some(folder) = self
+                        .stack_folders
+                        .iter_mut()
+                        .find(|s| &s.name == stack_name)
+                    && let Some(file) = folder.files.iter_mut().find(|f| &f.path == file_path)
+                {
+                    file.size_bytes = content.len();
+                    file.content = content;
+                    file.modified = false;
+                    self.status_notice = Some(format!("Saved {file_path}"));
+                }
+            }
+            FileEditability::TooLarge {
+                size_bytes,
+                max_bytes,
+            } => {
+                self.status_notice = Some(format!(
+                    "File too large for inline editor ({size_bytes} B > {max_bytes} B)"
+                ));
+            }
+            FileEditability::BinaryOrInvalidUtf8 => {
+                self.status_notice = Some("Binary files are read-only".to_string());
+            }
+        }
+    }
+
+    pub fn update_zip_preview(&mut self, runtime: StaticRuntime, port: u16, spa: bool) {
+        self.zip_runtime = runtime;
+        self.zip_app_port = port;
+        self.zip_spa_fallback = spa;
+        self.zip_dockerfile_preview = generate_static_dockerfile(&StaticSiteSpec {
+            runtime,
+            app_port: port,
+            spa_fallback: spa,
+            gzip_enabled: true,
+        });
+    }
+
+    pub fn create_builder_container(&mut self) {
+        if self.write_lock == WriteLockMode::ReadOnly {
+            self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            return;
+        }
+        let name = if self.builder_name.trim().is_empty() {
+            "custom-container".to_string()
+        } else {
+            self.builder_name.trim().to_string()
+        };
+        let image = if self.builder_image.trim().is_empty() {
+            "nginx:alpine".to_string()
+        } else {
+            self.builder_image.trim().to_string()
+        };
+        let id = ContainerId::new(format!("new-{name}"));
+        let c = ContainerSummary::new(id, name.clone(), image, ContainerState::Running);
+        self.containers.insert(0, c);
+        self.container_count = self.containers.len();
+        self.status_notice = Some(format!("Created container {name}"));
+        self.navigate(AppRoute::Containers);
+    }
+
+    pub fn create_host_secret(&mut self, name: &str, value: &str) {
+        if self.write_lock == WriteLockMode::ReadOnly {
+            self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            return;
+        }
+        let clean = name.trim();
+        if clean.is_empty() || value.is_empty() {
+            self.status_notice = Some("Secret name and value are required".to_string());
+            return;
+        }
+        self.host_secrets.push(HostSecretItem {
+            name: clean.to_string(),
+            driver: "file".to_string(),
+            created_label: "just now".to_string(),
+            in_use_by: Vec::new(),
+        });
+        self.new_secret_name.clear();
+        self.new_secret_value.clear();
+        self.status_notice = Some(format!("Created secret {clean} (value write-only)"));
+    }
+
+    pub fn remove_host_secret(&mut self, name: &str) {
+        if self.write_lock == WriteLockMode::ReadOnly {
+            self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            return;
+        }
+        self.host_secrets.retain(|s| s.name != name);
+        self.status_notice = Some(format!("Removed secret {name}"));
+    }
+
+    pub fn open_dry_run_prune(&mut self) {
+        let snapshot = self.host_snapshot();
+        self.dry_run_prune_plan = Some(calculate_dry_run_prune(&snapshot, self.prune_options));
+        self.active_overlay = ActiveOverlay::DryRunPrune;
+    }
+
+    pub fn confirm_execute_prune(&mut self) {
+        if self.write_lock == WriteLockMode::ReadOnly {
+            self.active_overlay = ActiveOverlay::SafeModeUnlock;
+            return;
+        }
+        if let Some(plan) = self.dry_run_prune_plan.clone() {
+            self.images.retain(|img| {
+                let tag = if img.tag.is_empty() {
+                    img.repository.clone()
+                } else {
+                    format!("{}:{}", img.repository, img.tag)
+                };
+                !plan.target_images.contains(&tag)
+            });
+            self.containers
+                .retain(|c| !plan.target_containers.contains(&c.name));
+            self.volumes
+                .retain(|v| !plan.target_volumes.contains(&v.name));
+            self.container_count = self.containers.len();
+            self.status_notice = Some(format!(
+                "Pruned {} images, {} containers, {} volumes",
+                plan.target_images.len(),
+                plan.target_containers.len(),
+                plan.target_volumes.len()
+            ));
+        }
+        self.dry_run_prune_plan = None;
+        self.active_overlay = ActiveOverlay::None;
+    }
+
+    pub fn topology_graph(&self) -> TopologyGraph {
+        build_topology_graph(self.topology_mode, &self.host_snapshot())
+    }
+
+    pub fn adjust_topology_zoom(&mut self, delta: f32) {
+        self.topology_zoom = (self.topology_zoom + delta).clamp(0.5, 2.0);
+    }
+
     #[cfg(feature = "dev-fixtures")]
     pub fn load_dev_fixtures(&mut self) {
         use podpane_core::model::{
-            HostStatus, HostTransport, IpamConfig, PortBinding, RuntimeKind,
+            DiskUsageCategory, EventSeverity, HostStatus, HostTransport, IpamConfig, PortBinding,
+            RuntimeKind,
         };
 
         let mut wsl = HostProfile::new(
@@ -1578,14 +2061,14 @@ impl AppState {
                 kind_badge: "Containers".to_string(),
                 status_summary: "1 / 2 running (1 OOMKilled)".to_string(),
                 healthy: false,
-                cpu_text: "—".to_string(),
+                cpu_text: "â€”".to_string(),
             },
         ];
         self.attention_items = vec![
             AttentionItem {
                 id: "oom".to_string(),
                 title: "seed-migrator exited (OOMKilled)".to_string(),
-                detail: "Exited 14m ago · Exit code 137".to_string(),
+                detail: "Exited 14m ago Â· Exit code 137".to_string(),
                 action_label: "Logs".to_string(),
                 target_route: AppRoute::Containers,
                 is_error: true,
@@ -1711,7 +2194,7 @@ impl AppState {
             "api-gateway",
         );
         self.multiplexer
-            .open_or_focus(logs_key.clone(), "Logs · api-gateway");
+            .open_or_focus(logs_key.clone(), "Logs Â· api-gateway");
         self.multiplexer.push_line(
             &logs_key,
             "2026-12-15T10:12:04Z INFO listening on 0.0.0.0:8080",
@@ -1759,6 +2242,174 @@ impl AppState {
             "2026-12-15T10:12:00Z [info] systemd[1204]: Started api.service".to_string(),
             "2026-12-15T10:12:04Z [info] api-gateway: listening on 127.0.0.1:8080".to_string(),
             "2026-12-15T10:14:21Z [warn] cache-pod.service: unit definition modified; daemon-reload pending".to_string(),
+        ];
+
+        self.stack_folders = vec![
+            StackFolderItem {
+                name: "web-stack".to_string(),
+                directory: "/srv/stacks/web-stack".to_string(),
+                branch: Some("main".to_string()),
+                source_kind: StackSourceKind::LocalFolder,
+                running: true,
+                files: vec![
+                    StackFileItem {
+                        path: "docker-compose.yml".to_string(),
+                        size_bytes: 286,
+                        content: "services:\n  api:\n    image: ghcr.io/podpane/api:1.4.2\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    networks:\n      - web-net\n  redis:\n    image: redis:7-alpine\n    networks:\n      - web-net\nnetworks:\n  web-net:\n    driver: bridge\n".to_string(),
+                        is_binary: false,
+                        modified: false,
+                    },
+                    StackFileItem {
+                        path: ".env".to_string(),
+                        size_bytes: 58,
+                        content: "PORT=8080\nRUST_LOG=info\nREDIS_URL=redis://redis:6379\n".to_string(),
+                        is_binary: false,
+                        modified: false,
+                    },
+                    StackFileItem {
+                        path: "README.md".to_string(),
+                        size_bytes: 162,
+                        content: "# web-stack\n\nCore API gateway and Redis cache stack managed on `Ubuntu 24.04`.\n\n- Entry port: `8080`\n- Network: `web-net`\n".to_string(),
+                        is_binary: false,
+                        modified: false,
+                    },
+                ],
+            },
+            StackFolderItem {
+                name: "edge-proxy".to_string(),
+                directory: "/srv/stacks/edge-proxy".to_string(),
+                branch: Some("production".to_string()),
+                source_kind: StackSourceKind::GitRepo,
+                running: true,
+                files: vec![
+                    StackFileItem {
+                        path: "compose.yaml".to_string(),
+                        size_bytes: 174,
+                        content: "services:\n  caddy:\n    image: caddy:2-alpine\n    ports:\n      - \"443:443\"\n    volumes:\n      - certs:/data\n".to_string(),
+                        is_binary: false,
+                        modified: false,
+                    },
+                    StackFileItem {
+                        path: "README.md".to_string(),
+                        size_bytes: 94,
+                        content: "# edge-proxy\n\nTLS termination proxy backed by Caddy 2 Alpine.\n".to_string(),
+                        is_binary: false,
+                        modified: false,
+                    },
+                ],
+            },
+        ];
+        self.selected_stack_folder = Some("web-stack".to_string());
+        self.selected_stack_file = Some("docker-compose.yml".to_string());
+        self.cli_import_compose_preview = parse_run_command(&self.cli_import_input)
+            .map(|spec| spec.to_compose_yaml())
+            .unwrap_or_default();
+        self.host_secrets = vec![
+            HostSecretItem {
+                name: "postgres_password".to_string(),
+                driver: "file".to_string(),
+                created_label: "12d ago".to_string(),
+                in_use_by: vec!["api-gateway".to_string()],
+            },
+            HostSecretItem {
+                name: "jwt_signing_key".to_string(),
+                driver: "pass".to_string(),
+                created_label: "5d ago".to_string(),
+                in_use_by: vec!["api-gateway".to_string()],
+            },
+            HostSecretItem {
+                name: "registry_token".to_string(),
+                driver: "file".to_string(),
+                created_label: "1d ago".to_string(),
+                in_use_by: Vec::new(),
+            },
+        ];
+        let mut storage = StorageBreakdown::default();
+        storage.host_total_bytes = 256_000_000_000;
+        storage.host_free_bytes = 241_200_000_000;
+        storage.categories = vec![
+            DiskUsageCategory {
+                label: "Images".to_string(),
+                total_count: 3,
+                active_count: 2,
+                size_bytes: 6_200_000_000,
+                reclaimable_bytes: 1_120_000_000,
+            },
+            DiskUsageCategory {
+                label: "Containers".to_string(),
+                total_count: 4,
+                active_count: 3,
+                size_bytes: 1_850_000_000,
+                reclaimable_bytes: 420_000_000,
+            },
+            DiskUsageCategory {
+                label: "Volumes".to_string(),
+                total_count: 3,
+                active_count: 2,
+                size_bytes: 5_400_000_000,
+                reclaimable_bytes: 980_000_000,
+            },
+            DiskUsageCategory {
+                label: "Build Cache".to_string(),
+                total_count: 14,
+                active_count: 2,
+                size_bytes: 1_350_000_000,
+                reclaimable_bytes: 600_000_000,
+            },
+        ];
+        self.storage_breakdown = storage;
+        self.prune_options.build_cache_bytes = 600_000_000;
+        self.top_processes = vec![
+            ProcessEntry {
+                container_name: "api-gateway".to_string(),
+                pid: "4821".to_string(),
+                user: "1000".to_string(),
+                cpu: "3.8%".to_string(),
+                memory: "142 MB".to_string(),
+                command: "/usr/local/bin/podpane-api --bind 0.0.0.0:8080".to_string(),
+            },
+            ProcessEntry {
+                container_name: "redis-cache".to_string(),
+                pid: "4910".to_string(),
+                user: "999".to_string(),
+                cpu: "1.1%".to_string(),
+                memory: "44 MB".to_string(),
+                command: "redis-server *:6379 --appendonly yes".to_string(),
+            },
+            ProcessEntry {
+                container_name: "edge-proxy".to_string(),
+                pid: "5032".to_string(),
+                user: "root".to_string(),
+                cpu: "0.7%".to_string(),
+                memory: "31 MB".to_string(),
+                command: "caddy run --config /etc/caddy/Caddyfile".to_string(),
+            },
+        ];
+        self.engine_events = vec![
+            EngineEvent {
+                timestamp_unix: 1_734_260_000,
+                resource_type: "container".to_string(),
+                action: "start".to_string(),
+                actor_name: "api-gateway".to_string(),
+                actor_id: "c1a2b3c4d5e6".to_string(),
+                severity: EventSeverity::Info,
+            },
+            EngineEvent {
+                timestamp_unix: 1_734_259_720,
+                resource_type: "container".to_string(),
+                action: "oom".to_string(),
+                actor_name: "seed-migrator".to_string(),
+                actor_id: "d9e8f7a6b5c4".to_string(),
+                severity: EventSeverity::Error,
+            },
+            EngineEvent {
+                timestamp_unix: 1_734_259_110,
+                resource_type: "network".to_string(),
+                action: "connect".to_string(),
+                actor_name: "web-net".to_string(),
+                actor_id: "net-web".to_string(),
+                severity: EventSeverity::Info,
+            },
         ];
 
         self.multiplexer.set_active(&shell_key);
