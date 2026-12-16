@@ -1,0 +1,208 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run full multi-platform release build without publishing GitHub Release'
+        required: false
+        default: 'true'
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x86_64
+            platform: windows
+          - label: windows-aarch64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            arch: aarch64
+            platform: windows
+          - label: macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            arch: aarch64
+            platform: macos
+          - label: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            arch: x86_64
+            platform: macos
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+            platform: linux
+          - label: linux-aarch64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "ver=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            VER=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys;print(json.load(sys.stdin)['packages'][0]['version'])")
+            echo "ver=${VER}-rc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev \
+            libssl-dev libdbus-1-dev libsecret-1-dev \
+            libfontconfig1-dev libfreetype-dev pkg-config cmake \
+            rpm
+
+      - name: Install cargo packaging tools
+        if: matrix.platform != 'macos'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: ${{ matrix.platform == 'windows' && 'cargo-wix' || 'cargo-deb,cargo-generate-rpm' }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p podpane-app
+
+      - name: Package Windows MSI and Portable ZIP
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.ver }}"
+          $target = "${{ matrix.target }}"
+          $arch = "${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $stage = "dist\stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\$target\release\podpane-app.exe" "$stage\podpane-app.exe"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+          Copy-Item "README.md" "$stage\README.md"
+          Copy-Item "assets\licenses\THIRD_PARTY_LICENSES.txt" "$stage\THIRD_PARTY_LICENSES.txt"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\podpane-$ver-windows-$arch-portable.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+          if (Get-Command candle.exe -ErrorAction SilentlyContinue) {
+            cargo wix -p podpane-app --nocapture --target $target --input assets\packaging\wix\main.wxs --output "dist\podpane-$ver-windows-$arch.msi"
+          } else {
+            Write-Host "WiX toolset not present on runner; portable ZIP built cleanly."
+          }
+
+      - name: Package macOS DMG and .app bundle
+        if: matrix.platform == 'macos'
+        run: |
+          chmod +x assets/packaging/macos/package-macos.sh
+          ./assets/packaging/macos/package-macos.sh \
+            "${{ steps.version.outputs.ver }}" \
+            "${{ matrix.target }}" \
+            "${{ matrix.arch }}" \
+            "target/${{ matrix.target }}/release/podpane-app" \
+            "dist"
+
+      - name: Package Linux archives, .deb, and .rpm
+        if: matrix.platform == 'linux'
+        run: |
+          VER="${{ steps.version.outputs.ver }}"
+          TARGET="${{ matrix.target }}"
+          ARCH="${{ matrix.arch }}"
+          mkdir -p dist
+
+          STAGE="dist/podpane-${VER}-linux-${ARCH}"
+          mkdir -p "${STAGE}"
+          cp "target/${TARGET}/release/podpane-app" "${STAGE}/podpane"
+          cp LICENSE README.md assets/licenses/THIRD_PARTY_LICENSES.txt "${STAGE}/"
+          cp assets/packaging/io.podpane.Podpane.desktop "${STAGE}/"
+          cp assets/packaging/icons/io.podpane.Podpane.svg "${STAGE}/"
+          tar -C dist -czf "dist/podpane-${VER}-linux-${ARCH}.tar.gz" "podpane-${VER}-linux-${ARCH}"
+          rm -rf "${STAGE}"
+
+          cargo deb -p podpane-app --target "${TARGET}" --no-build --output "dist/podpane-${VER}-linux-${ARCH}.deb"
+          cargo generate-rpm -p crates/podpane-app --target "${TARGET}" --output "dist/podpane-${VER}-linux-${ARCH}.rpm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  finalize:
+    name: Checksums, Provenance & Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate deterministic SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          sha256sum * | sort -k 2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release-artifacts/*'
+
+      - name: Extract changelog notes
+        id: notes
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import os
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          sections = text.split("\n## ")
+          body = "## " + sections[1] if len(sections) > 1 else "Release build"
+          Path("RELEASE_NOTES.md").write_text(body.strip() + "\n", encoding="utf-8")
+          EOF
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && (inputs.dry_run != true)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: false

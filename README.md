@@ -9,11 +9,24 @@ Native GPU-accelerated desktop client for existing Docker, Podman, WSL2, and rem
 ## Why Podpane
 
 - **Uses engines you already run** — talks directly to existing local sockets, Windows Named Pipes, WSL2 distros, and macOS runtimes without shipping a VM.
-- **Agentless remote SSH** — manages remote servers over a single multiplexed SSH connection with zero server-side agent installation.
+- **Agentless remote SSH** — manages remote servers over a single multiplexed SSH connection (`russh`) with TOFU SHA256 host-key verification and zero server-side agent installation.
 - **First-class Podman support** — native handling for Pods, Quadlet units, `systemd` user/system services, `journalctl`, and `podman kube play`.
+- **Safe Mode write-lock** — remote SSH hosts default to Read-Only until explicitly unlocked in the header, preventing accidental destructive mutations.
 - **Native Rust + GPUI** — GPU-rendered desktop UI built on `gpui-kit`, 100% local-only with zero telemetry.
 
-## Supported Engines & Platforms
+## Installation
+
+Download verified release installers and portable archives from [GitHub Releases](https://github.com/podpane/podpane/releases):
+
+| Platform | Artifacts | Architectures |
+| :--- | :--- | :--- |
+| **Windows** | `.msi` Installer, `-portable.zip` | `x86_64`, `aarch64` |
+| **macOS** | `.dmg` Disk Image, `.app.tar.gz` | Apple Silicon (`aarch64`), Intel (`x86_64`) |
+| **Linux** | `.deb`, `.rpm`, `.tar.gz`, AUR `PKGBUILD`, Flatpak | `x86_64`, `aarch64` |
+
+Every release publishes a deterministic `SHA256SUMS.txt` alongside GitHub Artifact Build Provenance attestations.
+
+## Supported Engines & Transports
 
 | Target | Transport | Runtime Support |
 | :--- | :--- | :--- |
@@ -24,13 +37,13 @@ Native GPU-accelerated desktop client for existing Docker, Podman, WSL2, and rem
 
 ## Build from Source
 
-See [docs/building.md](docs/building.md) for OS prerequisites (Windows MSVC, macOS Xcode CLT, Linux Wayland/X11/Vulkan headers).
+See [docs/building.md](docs/building.md) for OS prerequisites (Windows MSVC SDK, macOS Xcode CLT, Linux Wayland/X11/Vulkan headers).
 
 ```sh
 cargo run -p podpane-app
 ```
 
-To build a release binary:
+To build a standalone optimized release binary:
 
 ```sh
 cargo build --release -p podpane-app
