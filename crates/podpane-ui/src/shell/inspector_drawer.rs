@@ -1,10 +1,9 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
+    Context, FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::components::{IconButton, PaneButton, StatusDot, StatusTone};
@@ -14,11 +13,11 @@ use crate::theme::PodpaneThemeExt;
 
 pub fn render_inspector_drawer(
     state: &AppState,
-    terminal_cmd_input: &Entity<InputState>,
+    terminal_focus_handle: &FocusHandle,
     window: &Window,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> impl IntoElement {
-    let tokens = &cx.podpane_theme().tokens;
+    let tokens = cx.podpane_theme().tokens.clone();
     let expanded = state.drawer_expanded;
     let viewport_h = f32::from(window.viewport_size().height);
     let max_h = (viewport_h - 120.0).max(260.0);
@@ -53,27 +52,9 @@ pub fn render_inspector_drawer(
         tokens.line_strong
     };
 
-    let is_interactive_shell = active_session.is_some_and(|s| {
-        matches!(
-            s.kind,
-            DrawerSessionKind::Terminal | DrawerSessionKind::HostShell
-        )
-    });
-    let shell_prompt = active_session.map_or_else(
-        || "$".to_string(),
-        |s| {
-            let short_cwd = if s.cwd.len() > 28 {
-                format!("…{}", &s.cwd[s.cwd.len() - 27..])
-            } else {
-                s.cwd.clone()
-            };
-            format!("{}:{}$", s.title, short_cwd)
-        },
-    );
-    let shell_busy = active_session.is_some_and(|s| state.terminal_busy_sessions.contains(&s.id));
     let shell_ext_container = active_session
         .and_then(|s| (s.kind == DrawerSessionKind::Terminal).then(|| s.target_id.clone()));
-    let active_clear_id = active_session.map(|s| s.id.clone());
+    let terminal_focused = terminal_focus_handle.is_focused(window);
 
     div()
         .id("inspector-drawer")
@@ -258,6 +239,35 @@ pub fn render_inspector_drawer(
                 )
                 .child(div().flex_1())
                 .when_some(active_session, |bar, session| {
+                    if matches!(
+                        session.kind,
+                        DrawerSessionKind::Terminal | DrawerSessionKind::HostShell
+                    ) {
+                        let clear_id = session.id.clone();
+                        let ext_target = shell_ext_container.clone();
+                        return bar
+                            .child(
+                                PaneButton::new("drawer-terminal-clear", "Clear")
+                                    .secondary()
+                                    .compact_height()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.update(cx, |s, _| {
+                                            s.clear_session_lines(&clear_id);
+                                        });
+                                        this.trigger_terminal_bytes(&clear_id, vec![0x0c], cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                PaneButton::new("drawer-terminal-ext", "External")
+                                    .secondary()
+                                    .compact_height()
+                                    .icon(IconName::ExternalLink)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_open_external_terminal(ext_target.clone(), cx);
+                                    })),
+                            );
+                    }
                     if !matches!(
                         session.kind,
                         DrawerSessionKind::Logs | DrawerSessionKind::StackLogs
@@ -366,8 +376,9 @@ pub fn render_inspector_drawer(
                 })
                 .child(
                     IconButton::new("drawer-maximize-btn", max_icon).on_click(cx.listener(
-                        |this, _, _, cx| {
+                        |this, _, window, cx| {
                             this.state.update(cx, |s, _| s.toggle_drawer_maximized());
+                            this.sync_active_pty_size(window, cx);
                             cx.notify();
                         },
                     )),
@@ -395,6 +406,20 @@ pub fn render_inspector_drawer(
                     .text_size(px(12.0))
                     .line_height(px(18.0))
                     .when_some(active_session, |body, session| {
+                        if matches!(
+                            session.kind,
+                            DrawerSessionKind::Terminal | DrawerSessionKind::HostShell
+                        ) {
+                            return body.child(
+                                crate::shell::terminal_view::render_terminal_surface(
+                                    session,
+                                    state.terminal_screens.get(&session.id),
+                                    terminal_focus_handle,
+                                    terminal_focused,
+                                    cx,
+                                ),
+                            );
+                        }
                         if session.kind == DrawerSessionKind::Env {
                             let sid = session.id.clone();
                             return body
@@ -505,72 +530,6 @@ pub fn render_inspector_drawer(
                             )
                     }),
             )
-            .when(is_interactive_shell, |col| {
-                let clear_target = active_clear_id.clone();
-                let ext_target = shell_ext_container.clone();
-                col.child(
-                    div()
-                        .id("drawer-terminal-input-bar")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .bg(tokens.bg_shell)
-                        .border_t_1()
-                        .border_color(tokens.line_hairline)
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(11.0))
-                                .text_color(tokens.accent_fg)
-                                .flex_shrink_0()
-                                .child(shell_prompt),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(terminal_cmd_input).id("drawer-terminal-input")),
-                        )
-                        .child(
-                            PaneButton::new(
-                                "drawer-terminal-run",
-                                if shell_busy { "Running..." } else { "Run" },
-                            )
-                            .primary()
-                            .compact_height()
-                            .disabled(shell_busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger_terminal_submit(window, cx);
-                            })),
-                        )
-                        .when_some(clear_target, |row, cid| {
-                            row.child(
-                                PaneButton::new("drawer-terminal-clear", "Clear")
-                                    .secondary()
-                                    .compact_height()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.update(cx, |s, _| {
-                                            s.clear_session_lines(&cid);
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .child(
-                            PaneButton::new("drawer-terminal-ext", "External")
-                                .secondary()
-                                .compact_height()
-                                .icon(IconName::ExternalLink)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_open_external_terminal(ext_target.clone(), cx);
-                                })),
-                        ),
-                )
-            })
         })
 }
 

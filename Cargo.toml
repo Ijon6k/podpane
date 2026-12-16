@@ -47,6 +47,8 @@ sha1 = "0.10"
 russh = { version = "0.54", default-features = false, features = ["flate2", "ring", "rsa", "async-trait"] }
 russh-sftp = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+portable-pty = "0.8"
+vt100 = "0.15"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

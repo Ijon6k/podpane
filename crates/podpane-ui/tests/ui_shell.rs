@@ -1254,10 +1254,10 @@ fn notifications_monitoring_tree_host_shell_and_confirm_dependents_work(cx: &mut
         assert!(root.read(cx).state().read(cx).monitoring_anomalies_only);
         window.click("mon-filter-anomalies", cx);
 
-        // Host shell button opens interactive terminal bar
+        // Host shell button opens real PTY terminal surface (no bottom input box)
         window.click("drawer-host-shell-btn", cx);
         assert!(root.read(cx).state().read(cx).drawer_expanded);
-        assert!(window.find("drawer-terminal-run").bounds().size.width > px(0.0));
+        assert!(window.find("terminal-surface").bounds().size.width > px(0.0));
 
         // Confirm remove dependents checkbox toggles cleanly
         root.update(cx, |app_root, cx| {
@@ -1273,6 +1273,111 @@ fn notifications_monitoring_tree_host_shell_and_confirm_dependents_work(cx: &mut
         assert!(root.read(cx).state().read(cx).remove_dependents_checked);
         window.click("confirm-dependents-toggle", cx);
         assert!(!root.read(cx).state().read(cx).remove_dependents_checked);
+    })
+    .unwrap();
+}
+
+#[test]
+fn terminal_keystroke_encoding_handles_interactive_prompts_and_controls() {
+    use podpane_ui::shell::terminal_view::encode_keystroke_to_pty_bytes;
+
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("y", Some("y"), false, false, false),
+        Some(b"y".to_vec())
+    );
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("n", Some("n"), false, false, false),
+        Some(b"n".to_vec())
+    );
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("enter", None, false, false, false),
+        Some(b"\r".to_vec())
+    );
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("backspace", None, false, false, false),
+        Some(vec![0x7f])
+    );
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("tab", None, false, false, false),
+        Some(b"\t".to_vec())
+    );
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("c", None, true, false, false),
+        Some(vec![0x03])
+    );
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("up", None, false, false, false),
+        Some(b"\x1b[A".to_vec())
+    );
+    assert_eq!(
+        encode_keystroke_to_pty_bytes("space", None, false, false, false),
+        Some(b" ".to_vec())
+    );
+}
+
+#[gpui_kit::test]
+fn containers_start_stop_and_three_dot_menu_work_in_list_and_grid_views(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("nav-containers", cx);
+
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                let mut c1 = ContainerSummary::new(
+                    ContainerId::new("c1"),
+                    "web-app",
+                    "nginx:alpine",
+                    ContainerState::Running,
+                );
+                c1.cpu_percent = 1.5;
+                c1.memory_bytes = 32 * 1024 * 1024;
+                let c2 = ContainerSummary::new(
+                    ContainerId::new("c2"),
+                    "worker",
+                    "alpine:3.20",
+                    ContainerState::Exited {
+                        exit_code: 0,
+                        oom_killed: false,
+                    },
+                );
+                s.containers = vec![c1, c2];
+            });
+        });
+        window.render_frame(cx);
+
+        // Start/Stop icon buttons render cleanly for both running & exited containers
+        assert!(window.find("ctr-stop-c1").bounds().size.width > px(0.0));
+        assert!(window.find("ctr-start-c2").bounds().size.width > px(0.0));
+
+        // 3-dot overflow menu opens in List view with Copy run & Remove...
+        window.click("ctr-more-c1", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).container_menu_open,
+            Some(ContainerId::new("c1"))
+        );
+        assert!(window.find("ctr-menu-copy-run-c1").bounds().size.width > px(0.0));
+        assert!(window.find("ctr-menu-rm-c1").bounds().size.width > px(0.0));
+
+        // Clicking Copy run closes menu and sets clipboard notice
+        window.click("ctr-menu-copy-run-c1", cx);
+        assert_eq!(root.read(cx).state().read(cx).container_menu_open, None);
+
+        // Switch to Grid view and verify Start/Stop & 3-dot menu work there too
+        window.click("ctr-view-grid", cx);
+        assert!(window.find("ctr-card-start-c2").bounds().size.width > px(0.0));
+        window.click("ctr-card-more-c1", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).container_menu_open,
+            Some(ContainerId::new("c1"))
+        );
+        assert!(window.find("ctr-menu-rm-c1").bounds().size.width > px(0.0));
+        window.click("ctr-menu-rm-c1", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::ConfirmAction
+        );
+        window.press("escape", cx);
     })
     .unwrap();
 }

@@ -10,6 +10,7 @@ pub mod manager;
 pub mod podman;
 pub mod pty;
 pub mod ssh;
+pub mod terminal;
 pub mod transport;
 pub mod updater;
 
@@ -55,6 +56,9 @@ pub use pty::{
     TerminalSession, is_sensitive_env_key,
 };
 pub use ssh::SshRuntimeCredentials;
+pub use terminal::{
+    TerminalColor, TerminalLaunchSpec, TerminalRegistry, TerminalScreenSnapshot, TerminalSpan,
+};
 pub use updater::{
     GITHUB_RELEASES_LATEST_URL, UpdateCheckOutcome, compare_release_version, fetch_latest_release,
     parse_semver,

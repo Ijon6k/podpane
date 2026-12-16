@@ -773,6 +773,14 @@ impl SshSession {
         Ok(channel.into_stream())
     }
 
+    pub async fn open_session_channel(&self) -> Result<russh::Channel<client::Msg>, EngineError> {
+        let guard = self.handle.lock().await;
+        guard
+            .channel_open_session()
+            .await
+            .map_err(|e| EngineError::Ssh(format!("failed to open SSH PTY session channel: {e}")))
+    }
+
     pub async fn open_sftp_channel(&self) -> Result<russh_sftp::client::SftpSession, EngineError> {
         let guard = self.handle.lock().await;
         let channel = guard

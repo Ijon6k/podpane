@@ -1576,3 +1576,32 @@ bbbb2222\t0.00%\t2.5MB / 3.71GB\t0B / 0B\t3
     assert!(host_cmd.contains("cd '/home/pixy/stacks'"));
     assert!(host_cmd.contains("__PODPANE_PWD__="));
 }
+
+#[test]
+fn vt100_terminal_screen_buffer_renders_inline_prompts_and_ansi_colors() {
+    use podpane_engine::TerminalColor;
+    use podpane_engine::terminal::screen::TerminalScreenBuffer;
+
+    let mut buf = TerminalScreenBuffer::new(80, 24);
+    buf.process(b"\x1b[32m[root@arch /]# \x1b[0mpacman -Sy\r\n");
+    // Simulate interactive prompt with NO trailing newline (e.g. Arch pacman / apt y/N)
+    buf.process(b"\x1b[1;33m:: Proceed with installation? [Y/n] \x1b[0m");
+
+    let snap = buf.snapshot(true);
+    assert!(snap.alive);
+    assert_eq!(snap.cursor_row, 1);
+    assert!(snap.cursor_col >= 35);
+    assert!(snap.lines[0].iter().any(|s| s.fg == TerminalColor::Green));
+    let plain = snap.plain_text();
+    assert!(plain.contains("[root@arch /]# pacman -Sy"));
+    assert!(plain.contains(":: Proceed with installation? [Y/n]"));
+
+    // Resize updates dimensions & revision
+    let rev_before = snap.revision;
+    buf.resize(100, 30);
+    let snap2 = buf.snapshot(false);
+    assert_eq!(snap2.cols, 100);
+    assert_eq!(snap2.rows, 30);
+    assert!(!snap2.alive);
+    assert!(snap2.revision > rev_before);
+}

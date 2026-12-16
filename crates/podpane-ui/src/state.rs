@@ -24,11 +24,12 @@ use podpane_engine::{
     ComposeAction, CreateNetworkSpec, CreatePodSpec, EngineError, EngineManager, FileEditability,
     HostDirectoryListing, HostKeyPromptInfo, HostSnapshot, HostStackWorkspace, PodAction,
     PruneFilterOptions, SessionKey, SessionKind, SessionMultiplexer, SshRuntimeCredentials,
-    StackFileGuardrail, StaticRuntime, StaticSiteSpec, SystemdAction, TopologyGraph, TopologyMode,
-    UpdateCheckOutcome, build_compose_command, build_git_clone_command,
-    build_git_pull_rebuild_command, build_save_quadlet_path, build_systemctl_command,
-    build_topology_graph, calculate_dry_run_prune, check_stack_file_editable, classify_stack_file,
-    generate_static_dockerfile, load_local_stack_workspace, reconstruct_run_command,
+    StackFileGuardrail, StaticRuntime, StaticSiteSpec, SystemdAction, TerminalScreenSnapshot,
+    TopologyGraph, TopologyMode, UpdateCheckOutcome, build_compose_command,
+    build_git_clone_command, build_git_pull_rebuild_command, build_save_quadlet_path,
+    build_systemctl_command, build_topology_graph, calculate_dry_run_prune,
+    check_stack_file_editable, classify_stack_file, generate_static_dockerfile,
+    load_local_stack_workspace, reconstruct_run_command,
 };
 use podpane_platform::AppPaths;
 use podpane_platform::discovery::discover_local_hosts;
@@ -621,6 +622,7 @@ pub struct AppState {
     pub active_session_id: Option<String>,
     pub session_cwds: HashMap<String, String>,
     pub terminal_busy_sessions: BTreeSet<String>,
+    pub terminal_screens: HashMap<String, TerminalScreenSnapshot>,
     pub tasks: Vec<BackgroundTask>,
     pub notifications: Vec<NotificationEntry>,
     pub next_notification_id: u64,
@@ -652,6 +654,7 @@ pub struct AppState {
     pub container_search: String,
     pub selected_containers: BTreeSet<String>,
     pub collapsed_stacks: BTreeSet<String>,
+    pub container_menu_open: Option<ContainerId>,
     pub inspected_container: Option<ContainerInspect>,
     pub inspected_container_tab: ContainerInspectTab,
     pub inspected_container_diff: Vec<WritableDiffEntry>,
@@ -814,6 +817,7 @@ impl AppState {
             active_session_id: None,
             session_cwds: HashMap::new(),
             terminal_busy_sessions: BTreeSet::new(),
+            terminal_screens: HashMap::new(),
             tasks: Vec::new(),
             notifications: Vec::new(),
             next_notification_id: 1,
@@ -845,6 +849,7 @@ impl AppState {
             container_search: String::new(),
             selected_containers: BTreeSet::new(),
             collapsed_stacks: BTreeSet::new(),
+            container_menu_open: None,
             inspected_container: None,
             inspected_container_tab: ContainerInspectTab::Overview,
             inspected_container_diff: Vec::new(),
@@ -976,6 +981,7 @@ impl AppState {
             self.active_host_id = Some(id.clone());
             self.active_overlay = ActiveOverlay::None;
             self.host_menu_open = None;
+            self.container_menu_open = None;
             self.renaming_host_id = None;
             self.host_loading = false;
             self.loading_message = None;
@@ -1040,6 +1046,7 @@ impl AppState {
     pub fn navigate(&mut self, route: AppRoute) {
         self.active_route = route;
         self.active_overlay = ActiveOverlay::None;
+        self.container_menu_open = None;
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -1074,6 +1081,7 @@ impl AppState {
 
     pub fn close_overlay(&mut self) {
         self.active_overlay = ActiveOverlay::None;
+        self.container_menu_open = None;
     }
 
     pub fn unlock_safe_mode(&mut self) {
@@ -1132,6 +1140,10 @@ impl AppState {
     }
 
     pub fn close_session(&mut self, id: &str) {
+        if let Some(engine) = &self.engine {
+            engine.close_pty(id);
+        }
+        self.terminal_screens.remove(id);
         if let Some(key) = self.session_key_by_slug(id) {
             self.multiplexer.close(&key);
             self.sync_sessions_from_multiplexer();
@@ -1144,6 +1156,10 @@ impl AppState {
     }
 
     pub fn close_all_sessions(&mut self) {
+        if let Some(engine) = &self.engine {
+            engine.close_all_ptys();
+        }
+        self.terminal_screens.clear();
         self.multiplexer.close_all();
         self.sessions.clear();
         self.active_session_id = None;

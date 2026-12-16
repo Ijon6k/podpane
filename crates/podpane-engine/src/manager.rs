@@ -36,6 +36,7 @@ use crate::pty::SessionMultiplexer;
 use crate::ssh::known_hosts::{default_known_hosts_path, trust_and_save_host_key};
 use crate::ssh::session::{SshConnectConfig, SshJumpTarget, SshRuntimeCredentials, SshSession};
 use crate::ssh::tunnel::TunnelRegistry;
+use crate::terminal::{TerminalLaunchSpec, TerminalRegistry, TerminalScreenSnapshot};
 use crate::transport::{
     SshSocketConnector, WslRelayConnector,
     ssh::{RemoteSocketProbe, probe_remote_socket},
@@ -99,6 +100,7 @@ pub struct EngineManager {
     metric_cursors: Mutex<HashMap<HostId, HostMetricCursor>>,
     pub tunnels: Mutex<TunnelRegistry>,
     pub multiplexer: Mutex<SessionMultiplexer>,
+    pub terminals: TerminalRegistry,
     pub lock_on_host_switch: bool,
     pub op_timeout_secs: u64,
 }
@@ -123,6 +125,7 @@ impl EngineManager {
             metric_cursors: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(TunnelRegistry::new()),
             multiplexer: Mutex::new(SessionMultiplexer::default()),
+            terminals: TerminalRegistry::new(),
             lock_on_host_switch: true,
             op_timeout_secs: 10,
         })
@@ -822,6 +825,85 @@ impl EngineManager {
         container_id: Option<&str>,
     ) -> Result<(), EngineError> {
         open_external_terminal_for_host(profile, container_id)
+    }
+
+    pub fn open_pty_terminal(
+        &self,
+        slug: &str,
+        profile: &HostProfile,
+        spec: &TerminalLaunchSpec,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalScreenSnapshot, EngineError> {
+        if let HostTransport::RemoteSsh {
+            alias,
+            hostname,
+            port,
+            user,
+            auth_method,
+            identity_file,
+            proxy_jump,
+            ..
+        } = &profile.transport
+        {
+            let ssh_session = self.runtime.block_on(async {
+                let existing = {
+                    let guard = self.ssh_sessions.lock().await;
+                    guard.get(&profile.id).cloned()
+                };
+                if let Some(s) = existing {
+                    return Ok::<Arc<SshSession>, EngineError>(s);
+                }
+                let cfg = build_ssh_connect_config(
+                    alias,
+                    hostname,
+                    *port,
+                    user,
+                    *auth_method,
+                    identity_file.as_deref(),
+                    proxy_jump.as_deref(),
+                );
+                let ephemeral = self
+                    .ephemeral_ssh_creds
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&profile.id).cloned());
+                let creds = NativeKeyringStore::new();
+                let connected = Arc::new(SshSession::connect(cfg, Some(&creds), ephemeral).await?);
+                let mut guard = self.ssh_sessions.lock().await;
+                guard.insert(profile.id.clone(), Arc::clone(&connected));
+                Ok(connected)
+            })?;
+            return self.terminals.open_ssh(
+                &self.runtime,
+                slug,
+                ssh_session,
+                profile.runtime,
+                spec,
+                (cols, rows),
+            );
+        }
+        self.terminals.open_local(slug, profile, spec, cols, rows)
+    }
+
+    pub fn write_pty_bytes(&self, slug: &str, bytes: &[u8]) -> Result<(), EngineError> {
+        self.terminals.write_bytes(slug, bytes)
+    }
+
+    pub fn resize_pty(&self, slug: &str, cols: u16, rows: u16) -> Result<(), EngineError> {
+        self.terminals.resize(slug, cols, rows)
+    }
+
+    pub fn poll_pty_snapshot(&self, slug: &str) -> Option<TerminalScreenSnapshot> {
+        self.terminals.snapshot(slug)
+    }
+
+    pub fn close_pty(&self, slug: &str) {
+        self.terminals.close(slug);
+    }
+
+    pub fn close_all_ptys(&self) {
+        self.terminals.close_all();
     }
 
     pub fn save_trusted_host_key(
