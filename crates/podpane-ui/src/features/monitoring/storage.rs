@@ -1,0 +1,270 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, div, px,
+};
+
+use crate::components::{BadgeTone, EmptyState, PaneButton, SectionCard, StatusBadge};
+use crate::overlays::dry_run_prune::format_bytes;
+use crate::state::{AppState, StorageScale};
+use crate::theme::PodpaneThemeExt;
+
+pub fn render_storage_prune(
+    state: &AppState,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> AnyElement {
+    let tokens = cx.podpane_theme().tokens.clone();
+    let total_used: u64 = state
+        .storage_breakdown
+        .categories
+        .iter()
+        .map(|c| c.size_bytes)
+        .sum();
+    let is_percent = state.storage_scale == StorageScale::Percent;
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            SectionCard::new("Disk Usage Breakdown & Prune Policy")
+                .header_right(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(scale_pill(
+                            "storage-scale-abs",
+                            "Absolute",
+                            !is_percent,
+                            StorageScale::Absolute,
+                            cx,
+                        ))
+                        .child(scale_pill(
+                            "storage-scale-pct",
+                            "Percent",
+                            is_percent,
+                            StorageScale::Percent,
+                            cx,
+                        ))
+                        .child(
+                            PaneButton::new("mon-open-prune-btn", "Dry-Run Prune...")
+                                .danger()
+                                .compact_height()
+                                .icon(IconName::Trash)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, _| s.open_dry_run_prune());
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(filter_toggle(
+                            "prune-opt-dangling",
+                            "Dangling Images",
+                            state.prune_options.dangling_images,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, _| {
+                                    s.prune_options.dangling_images =
+                                        !s.prune_options.dangling_images;
+                                });
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
+                        .child(filter_toggle(
+                            "prune-opt-containers",
+                            "Stopped Containers",
+                            state.prune_options.stopped_containers,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, _| {
+                                    s.prune_options.stopped_containers =
+                                        !s.prune_options.stopped_containers;
+                                });
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
+                        .child(filter_toggle(
+                            "prune-opt-volumes",
+                            "Unused Volumes (Danger)",
+                            state.prune_options.unused_volumes,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, _| {
+                                    s.prune_options.unused_volumes =
+                                        !s.prune_options.unused_volumes;
+                                });
+                                cx.notify();
+                            }),
+                            cx,
+                        )),
+                )
+                .child(if state.storage_breakdown.categories.is_empty() {
+                    EmptyState::new(
+                        IconName::HardDrive,
+                        "No Storage Telemetry Collected",
+                        "Query docker/podman system df to inspect disk usage and reclaimable layers.",
+                    )
+                    .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children(state.storage_breakdown.categories.iter().enumerate().map(
+                            |(i, cat)| {
+                                let pct = if total_used == 0 {
+                                    0.0
+                                } else {
+                                    (cat.size_bytes as f64 / total_used as f64) * 100.0
+                                };
+                                let value_text = if is_percent {
+                                    format!("{pct:.1}%")
+                                } else {
+                                    format_bytes(cat.size_bytes)
+                                };
+                                div()
+                                    .id(("storage-cat", i))
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .rounded(tokens.radius_control)
+                                    .bg(tokens.bg_inset)
+                                    .border_1()
+                                    .border_color(tokens.line_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(tokens.text_primary)
+                                                    .child(cat.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(format!(
+                                                        "{} total ({} active)",
+                                                        cat.total_count, cat.active_count
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(StatusBadge::new(
+                                                format!("Reclaimable {}", format_bytes(cat.reclaimable_bytes)),
+                                                BadgeTone::Amber,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_family("JetBrains Mono")
+                                                    .text_color(tokens.text_primary)
+                                                    .child(value_text),
+                                            ),
+                                    )
+                            },
+                        ))
+                        .into_any_element()
+                }),
+        )
+        .into_any_element()
+}
+
+fn scale_pill(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    scale: StorageScale,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> impl IntoElement {
+    let tokens = &cx.podpane_theme().tokens;
+    div()
+        .id(id)
+        .test_support()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(tokens.radius_control)
+        .bg(if active {
+            tokens.bg_selected
+        } else {
+            tokens.bg_inset
+        })
+        .border_1()
+        .border_color(if active {
+            tokens.accent_default
+        } else {
+            tokens.line_hairline
+        })
+        .flex()
+        .items_center()
+        .text_size(px(11.0))
+        .text_color(if active {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.state.update(cx, |s, _| s.storage_scale = scale);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn filter_toggle(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> impl IntoElement {
+    let tokens = &cx.podpane_theme().tokens;
+    div()
+        .id(id)
+        .test_support()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(tokens.radius_control)
+        .bg(if enabled {
+            tokens.bg_selected
+        } else {
+            tokens.bg_inset
+        })
+        .border_1()
+        .border_color(if enabled {
+            tokens.accent_default
+        } else {
+            tokens.line_hairline
+        })
+        .flex()
+        .items_center()
+        .text_size(px(11.0))
+        .text_color(if enabled {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(if enabled {
+            format!("✓ {label}")
+        } else {
+            label.to_string()
+        })
+}

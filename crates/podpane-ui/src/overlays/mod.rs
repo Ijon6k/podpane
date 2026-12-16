@@ -1,10 +1,12 @@
 pub mod activity;
+pub mod clone_git;
 pub mod command_palette;
 pub mod confirm_action;
 pub mod connect_host;
 pub mod create_network;
 pub mod create_pod;
 pub mod create_volume;
+pub mod dry_run_prune;
 pub mod engine_error;
 pub mod host_key_trust;
 pub mod host_switcher;
@@ -37,6 +39,9 @@ pub struct OverlayInputs {
     pub network_gateway_input: Entity<InputState>,
     pub pod_name_input: Entity<InputState>,
     pub pod_port_input: Entity<InputState>,
+    pub git_url_input: Entity<InputState>,
+    pub git_branch_input: Entity<InputState>,
+    pub git_target_dir_input: Entity<InputState>,
 }
 
 pub fn render_active_overlay(
@@ -78,6 +83,8 @@ pub fn render_active_overlay(
         ActiveOverlay::CreatePod => create_pod::render_create_pod_modal(state, inputs, cx),
         ActiveOverlay::PortForwardPopover => port_popover::render_port_popover(state, cx),
         ActiveOverlay::ConfirmAction => confirm_action::render_confirm_action_modal(state, cx),
+        ActiveOverlay::CloneGitRepo => clone_git::render_clone_git_modal(state, inputs, cx),
+        ActiveOverlay::DryRunPrune => dry_run_prune::render_dry_run_prune_modal(state, cx),
     };
 
     Some(
