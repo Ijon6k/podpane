@@ -2,18 +2,23 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod assets;
+mod crash;
 mod logging;
 
 use anyhow::Result;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
-use podpane_core::theme::PodpaneTheme;
+use podpane_core::settings::load_settings_or_default;
 use podpane_platform::AppPaths;
 use podpane_ui::{AppRoot, Quit, apply_theme, bind_default_keys};
 
 fn main() -> Result<()> {
     let paths = AppPaths::resolve()?;
     let _log_guard = logging::init(&paths.logs_dir)?;
+    crash::install_panic_hook(paths.clone());
+
+    let persisted_settings = load_settings_or_default(&paths.settings_file_path());
+    let startup_theme = persisted_settings.theme;
 
     tracing::info!(
         version = podpane_core::APP_VERSION,
@@ -23,21 +28,23 @@ fn main() -> Result<()> {
 
     gpui_kit::application()
         .with_assets(assets::PodpaneAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             let _ = cx.text_system().add_fonts(assets::embedded_fonts());
-            apply_theme(PodpaneTheme::dark_obsidian(), None, cx);
+            apply_theme(startup_theme, None, cx);
 
             cx.on_action(|_: &Quit, cx| cx.quit());
             bind_default_keys(cx);
 
-            gpui_kit::open_window(window_options(), cx, |window, cx| {
+            let paths_for_window = paths;
+            gpui_kit::open_window(window_options(), cx, move |window, cx| {
                 let root = cx.new(|cx| AppRoot::new(window, cx));
-                #[cfg(feature = "dev-fixtures")]
                 root.update(cx, |app_root, cx| {
-                    app_root
-                        .state()
-                        .update(cx, |state, _| state.load_dev_fixtures());
+                    app_root.state().update(cx, |state, _| {
+                        state.load_persisted_settings(&paths_for_window);
+                        #[cfg(feature = "dev-fixtures")]
+                        state.load_dev_fixtures();
+                    });
                 });
                 root
             })

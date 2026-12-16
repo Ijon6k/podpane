@@ -3,6 +3,7 @@
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, Window, px, size};
+use podpane_core::diagnostics::CrashReport;
 use podpane_core::model::{
     ContainerId, ContainerState, ContainerSummary, DiskUsageCategory, EngineEvent, EventSeverity,
     HostId, HostProfile, HostTransport, ImageId, ImageSummary, NetworkDriver, NetworkId,
@@ -10,8 +11,9 @@ use podpane_core::model::{
     RuntimeKind, SystemdScope, VolumeSummary,
 };
 use podpane_core::safety::WriteLockMode;
-use podpane_core::theme::PodpaneTheme;
+use podpane_core::theme::{BackdropStyle, PodpaneTheme};
 use podpane_engine::{SessionKey, SessionKind, TopologyMode};
+use podpane_platform::AppPaths;
 use podpane_ui::state::{
     ActiveOverlay, AppRoute, ContainerSortField, ContainerViewMode, DeploySubTab, MonitoringSubTab,
     PodsSubTab, SettingsTab, StackFileItem, StackFolderItem, StackSourceKind,
@@ -721,4 +723,131 @@ fn topology_modes_zoom_and_node_highlight(cx: &mut TestAppContext) {
         assert!((root.read(cx).state().read(cx).topology_zoom - 1.0).abs() < 0.01);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_all_6_subpages_and_theme_json_import_validation(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-settings-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_route,
+            AppRoute::Settings(SettingsTab::Appearance)
+        );
+
+        for (btn, expected_tab) in [
+            ("settings-nav-safety", SettingsTab::SafetySsh),
+            ("settings-nav-engines", SettingsTab::EnginesRegistries),
+            ("settings-nav-terminal", SettingsTab::TerminalLogs),
+            ("settings-nav-system", SettingsTab::System),
+            ("settings-nav-about", SettingsTab::AboutUpdates),
+            ("settings-nav-appearance", SettingsTab::Appearance),
+        ] {
+            window.click(btn, cx);
+            assert_eq!(
+                root.read(cx).state().read(cx).active_route,
+                AppRoute::Settings(expected_tab)
+            );
+        }
+
+        window.click("settings-import-theme-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::ImportThemeJson
+        );
+
+        window.click("import-theme-sample-invalid", cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .theme_import_validation
+                .is_err()
+        );
+        window.click("import-theme-apply-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::ImportThemeJson
+        );
+
+        window.click("import-theme-sample-valid", cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .theme_import_validation
+                .is_ok()
+        );
+        window.click("import-theme-apply-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
+        assert_eq!(cx.podpane_theme().theme.accent.as_str(), "#EC4899");
+        assert_eq!(
+            cx.podpane_theme().theme.backdrop.style,
+            BackdropStyle::Islands
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn crash_report_modal_renders_sanitized_summary_and_dismisses(cx: &mut TestAppContext) {
+    let temp_root =
+        std::env::temp_dir().join(format!("podpane-ui-crash-test-{}", std::process::id()));
+    let paths = AppPaths {
+        config_dir: temp_root.join("config"),
+        data_dir: temp_root.join("data"),
+        logs_dir: temp_root.join("logs"),
+        cache_dir: temp_root.join("cache"),
+        themes_dir: temp_root.join("config").join("themes"),
+    };
+    let report = CrashReport::new(
+        "0.1.0",
+        1_765_899_999,
+        "/Users/alice/podpane/main.rs:12",
+        "connection to 192.168.42.99 failed DATABASE_PASSWORD=supersecret",
+        "frame 0",
+    );
+    paths.write_crash_report(&report).unwrap();
+
+    let (handle, root) = open_test_root(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root
+                .state()
+                .update(cx, |s, _| s.load_persisted_settings(&paths));
+        });
+
+        window.render_frame(cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::CrashReport
+        );
+        let pending = root
+            .read(cx)
+            .state()
+            .read(cx)
+            .pending_crash
+            .clone()
+            .unwrap();
+        assert!(pending.report.panic_summary.contains("[REDACTED_IP]"));
+        assert!(pending.report.panic_summary.contains("[REDACTED]"));
+        assert!(!pending.report.panic_summary.contains("192.168.42.99"));
+        assert!(!pending.report.panic_summary.contains("supersecret"));
+
+        window.click("crash-dismiss-btn", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
+        assert!(root.read(cx).state().read(cx).pending_crash.is_none());
+        assert!(paths.read_unread_crash().is_none());
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&temp_root);
 }
