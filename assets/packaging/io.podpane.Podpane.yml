@@ -1,0 +1,30 @@
+app-id: io.podpane.Podpane
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: podpane
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.secrets
+  - --filesystem=xdg-run/podman:ro
+  - --filesystem=/run/docker.sock:ro
+modules:
+  - name: podpane
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+    build-commands:
+      - cargo build --release --offline -p podpane-app
+      - install -Dm755 target/release/podpane-app /app/bin/podpane
+      - install -Dm644 assets/packaging/io.podpane.Podpane.desktop /app/share/applications/io.podpane.Podpane.desktop
+      - install -Dm644 assets/packaging/io.podpane.Podpane.metainfo.xml /app/share/metainfo/io.podpane.Podpane.metainfo.xml
+      - install -Dm644 assets/packaging/icons/io.podpane.Podpane.svg /app/share/icons/hicolor/scalable/apps/io.podpane.Podpane.svg
+    sources:
+      - type: dir
+        path: ../..

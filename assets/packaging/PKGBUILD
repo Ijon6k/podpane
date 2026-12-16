@@ -1,0 +1,29 @@
+# Maintainer: Podpane Contributors <maintainers@podpane.io>
+pkgname=podpane
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native GPU-accelerated desktop client for Docker, Podman, WSL2, and remote SSH engines"
+arch=('x86_64' 'aarch64')
+url="https://github.com/podpane/podpane"
+license=('GPL-3.0-only')
+depends=('libxkbcommon' 'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader' 'openssl' 'libsecret' 'fontconfig' 'freetype2')
+makedepends=('cargo' 'rust' 'pkgconf' 'cmake')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked -p podpane-app
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 "target/release/podpane-app" "${pkgdir}/usr/bin/podpane"
+  install -Dm644 "assets/packaging/io.podpane.Podpane.desktop" "${pkgdir}/usr/share/applications/io.podpane.Podpane.desktop"
+  install -Dm644 "assets/packaging/io.podpane.Podpane.metainfo.xml" "${pkgdir}/usr/share/metainfo/io.podpane.Podpane.metainfo.xml"
+  install -Dm644 "assets/packaging/icons/io.podpane.Podpane.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.podpane.Podpane.svg"
+  install -Dm644 "assets/packaging/icons/podpane-128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/podpane.png"
+  install -Dm644 "assets/packaging/icons/podpane-256.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/podpane.png"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

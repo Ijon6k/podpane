@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Native GPU-accelerated desktop client for existing Docker, Podman, WSL2, and remote SSH engines."
 
 [features]
 default = []
@@ -21,8 +22,35 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 podpane-engine.workspace = true
+
+[package.metadata.deb]
+maintainer = "Podpane Contributors <maintainers@podpane.io>"
+copyright = "2026 Podpane Contributors <maintainers@podpane.io>"
+license-file = ["../../LICENSE", "0"]
+section = "utils"
+priority = "optional"
+depends = "libc6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libssl3, libsecret-1-0, libfontconfig1, libfreetype6"
+assets = [
+    ["target/release/podpane-app", "usr/bin/podpane", "755"],
+    ["../../assets/packaging/io.podpane.Podpane.desktop", "usr/share/applications/io.podpane.Podpane.desktop", "644"],
+    ["../../assets/packaging/io.podpane.Podpane.metainfo.xml", "usr/share/metainfo/io.podpane.Podpane.metainfo.xml", "644"],
+    ["../../assets/packaging/icons/io.podpane.Podpane.svg", "usr/share/icons/hicolor/scalable/apps/io.podpane.Podpane.svg", "644"],
+    ["../../assets/packaging/icons/podpane-128.png", "usr/share/icons/hicolor/128x128/apps/podpane.png", "644"],
+    ["../../assets/packaging/icons/podpane-256.png", "usr/share/icons/hicolor/256x256/apps/podpane.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/podpane-app", dest = "/usr/bin/podpane", mode = "0755" },
+    { source = "../../assets/packaging/io.podpane.Podpane.desktop", dest = "/usr/share/applications/io.podpane.Podpane.desktop", mode = "0644" },
+    { source = "../../assets/packaging/io.podpane.Podpane.metainfo.xml", dest = "/usr/share/metainfo/io.podpane.Podpane.metainfo.xml", mode = "0644" },
+    { source = "../../assets/packaging/icons/io.podpane.Podpane.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.podpane.Podpane.svg", mode = "0644" },
+]
 
 [lints]
 workspace = true

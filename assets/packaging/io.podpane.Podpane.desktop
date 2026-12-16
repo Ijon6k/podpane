@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Podpane
+Comment=Native desktop client for Docker, Podman, WSL2, and remote SSH engines
+Exec=podpane
+Icon=podpane
+Terminal=false
+Categories=Development;System;Utility;
+Keywords=docker;podman;containers;quadlet;systemd;ssh;wsl;
+StartupNotify=true
+StartupWMClass=podpane

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.podpane.Podpane</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Podpane</name>
+  <summary>Native GPU-accelerated client for Docker, Podman, WSL2, and remote SSH</summary>
+  <description>
+    <p>
+      Podpane is a native Rust + GPUI desktop client for managing Docker and Podman
+      containers, images, volumes, networks, pods, Quadlet units, and systemd services
+      across local sockets, Windows Named Pipes, WSL2 distros, macOS VMs, and remote
+      hosts over multiplexed SSH without installing any remote agent.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.podpane.Podpane.desktop</launchable>
+  <url type="homepage">https://github.com/podpane/podpane</url>
+  <url type="bugtracker">https://github.com/podpane/podpane/issues</url>
+  <provides>
+    <binary>podpane</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-16">
+      <description>
+        <p>Initial v0.1.0 open-source release with full Docker/Podman/SSH management, Quadlet editor, interactive topology, monitoring, and crash recovery.</p>
+      </description>
+    </release>
+  </releases>
+</component>

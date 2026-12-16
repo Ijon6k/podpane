@@ -1,0 +1,76 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product
+    Id='*'
+    Name='Podpane'
+    UpgradeCode='9E4D8C42-3E48-4C7A-B1B5-4C2B79B6F31A'
+    Manufacturer='Podpane Contributors'
+    Language='1033'
+    Codepage='1252'
+    Version='$(var.Version)'>
+
+    <Package
+      Id='*'
+      Keywords='Installer,Docker,Podman,Containers,SSH'
+      Description='Podpane Desktop Client Installer'
+      Manufacturer='Podpane Contributors'
+      InstallerVersion='450'
+      Languages='1033'
+      Compressed='yes'
+      InstallScope='perUser'
+      SummaryCodepage='1252' />
+
+    <MajorUpgrade
+      DowngradeErrorMessage='A newer version of Podpane is already installed.' />
+
+    <Media Id='1' Cabinet='podpane.cab' EmbedCab='yes' />
+    <Icon Id='PodpaneIcon.exe' SourceFile='assets\packaging\podpane.ico' />
+    <Property Id='ARPPRODUCTICON' Value='PodpaneIcon.exe' />
+    <Property Id='ARPHELPLINK' Value='https://github.com/podpane/podpane' />
+
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='LocalAppDataFolder'>
+        <Directory Id='APPLICATIONFOLDER' Name='Podpane'>
+          <Component Id='MainExecutable' Guid='7E91D1B8-3B57-46A4-92A1-8E65B1C8A012'>
+            <File
+              Id='PodpaneExe'
+              Name='podpane-app.exe'
+              DiskId='1'
+              Source='$(var.CargoTargetBinDir)\podpane-app.exe'
+              KeyPath='yes' />
+          </Component>
+          <Component Id='LicenseFile' Guid='C6B20A19-8385-4A74-B67F-51AB0DE7901C'>
+            <File Id='LicenseTxt' Name='LICENSE' DiskId='1' Source='LICENSE' KeyPath='yes' />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id='ProgramMenuFolder'>
+        <Directory Id='ApplicationProgramsFolder' Name='Podpane'>
+          <Component Id='ApplicationShortcut' Guid='48B41CE6-4B7A-4D7E-8671-8F001AB844C2'>
+            <Shortcut
+              Id='ApplicationStartMenuShortcut'
+              Name='Podpane'
+              Description='Native Desktop Client for Docker, Podman, WSL2, and Remote SSH'
+              Target='[APPLICATIONFOLDER]podpane-app.exe'
+              Icon='PodpaneIcon.exe'
+              WorkingDirectory='APPLICATIONFOLDER' />
+            <RemoveFolder Id='CleanUpShortCut' On='uninstall' />
+            <RegistryValue
+              Root='HKCU'
+              Key='Software\Podpane\Podpane'
+              Name='installed'
+              Type='integer'
+              Value='1'
+              KeyPath='yes' />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id='Complete' Level='1'>
+      <ComponentRef Id='MainExecutable' />
+      <ComponentRef Id='LicenseFile' />
+      <ComponentRef Id='ApplicationShortcut' />
+    </Feature>
+  </Product>
+</Wix>
