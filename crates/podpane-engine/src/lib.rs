@@ -45,7 +45,7 @@ pub use http_engine::{
 pub use manager::{
     DockerCliStat, EngineBackend, EngineManager, HostKeyPromptInfo, HostSnapshot,
     build_container_exec_shell_cmd, build_host_shell_cmd, parse_docker_stats_tsv,
-    parse_human_size_bytes,
+    parse_human_size_bytes, recompute_image_in_use,
 };
 pub use podman::{
     CreatePodSpec, PodAction, PodmanEngine, SystemdAction, build_journalctl_command,
@@ -55,7 +55,7 @@ pub use pty::{
     DEFAULT_SCROLLBACK_LINES, EnvEntry, SessionKey, SessionKind, SessionMultiplexer,
     TerminalSession, is_sensitive_env_key,
 };
-pub use ssh::SshRuntimeCredentials;
+pub use ssh::{ActiveTunnelInfo, PortForwardSpec, SshRuntimeCredentials};
 pub use terminal::{
     TerminalColor, TerminalLaunchSpec, TerminalRegistry, TerminalScreenSnapshot, TerminalSpan,
 };

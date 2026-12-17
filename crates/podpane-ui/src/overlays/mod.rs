@@ -19,6 +19,7 @@ pub mod port_popover;
 pub mod pull_image;
 pub mod safe_mode;
 pub mod shortcuts;
+pub mod ssh_password_prompt;
 pub mod volume_backup;
 
 use std::path::Path;
@@ -82,12 +83,16 @@ pub fn render_active_overlay(
         .inset_0()
         .bg(cx.podpane_theme().tokens.overlay_scrim)
         .on_click(cx.listener(|this, _, window, cx| {
-            let was_connect_host = this.state.read(cx).active_overlay == ActiveOverlay::ConnectHost;
+            let was_ssh_secret_modal = matches!(
+                this.state.read(cx).active_overlay,
+                ActiveOverlay::ConnectHost | ActiveOverlay::SshPasswordPrompt
+            );
             this.state.update(cx, |s, _| {
                 s.close_overlay();
+                s.ssh_password_prompt_host_id = None;
                 s.ssh_test_feedback = None;
             });
-            if was_connect_host {
+            if was_ssh_secret_modal {
                 this.clear_ssh_secret_inputs(window, cx);
             }
             cx.notify();
@@ -100,6 +105,9 @@ pub fn render_active_overlay(
         }
         ActiveOverlay::HostSwitcher => host_switcher::render_host_switcher(state, inputs, cx),
         ActiveOverlay::ConnectHost => connect_host::render_connect_host(state, inputs, cx),
+        ActiveOverlay::SshPasswordPrompt => {
+            ssh_password_prompt::render_ssh_password_prompt(state, inputs, cx)
+        }
         ActiveOverlay::SafeModeUnlock => safe_mode::render_safe_mode_unlock(state, cx),
         ActiveOverlay::Activity => activity::render_activity_popover(state, cx),
         ActiveOverlay::EngineError => engine_error::render_engine_error_modal(state, cx),

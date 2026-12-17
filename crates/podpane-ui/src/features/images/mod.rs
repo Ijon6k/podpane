@@ -1,12 +1,16 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt, div, px,
 };
 use podpane_core::model::{ImageInspect, ImageLayer, ImageSummary};
 
-use crate::components::{BadgeTone, EmptyState, IconButton, PaneButton, SectionCard, StatusBadge};
+use crate::components::{
+    BadgeTone, EmptyState, IconButton, PaneButton, SectionCard, StatusBadge,
+    render_search_filter_bar,
+};
 use crate::features::containers::format_bytes_compact;
 use crate::state::{
     ActiveOverlay, AppRoute, AppState, ConfirmActionKind, ImageFilter, ImageInspectTab,
@@ -15,7 +19,11 @@ use crate::theme::PodpaneThemeExt;
 
 const MAX_RENDERED_IMAGES: usize = 120;
 
-pub fn render_images(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) -> AnyElement {
+pub fn render_images(
+    state: &AppState,
+    search_input: &Entity<InputState>,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> AnyElement {
     if let Some((inspect, layers)) = &state.inspected_image {
         return render_image_inspect(state, inspect, layers, cx);
     }
@@ -24,6 +32,11 @@ pub fn render_images(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) 
     let total = state.images.len();
     let in_use = state.images.iter().filter(|i| i.in_use).count();
     let dangling = state.images.iter().filter(|i| i.dangling).count();
+    let unused = state
+        .images
+        .iter()
+        .filter(|i| !i.in_use && !i.dangling)
+        .count();
     let filtered = state.filtered_images();
     let shown = filtered.len();
 
@@ -60,6 +73,13 @@ pub fn render_images(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) 
                             cx,
                         ))
                         .child(img_filter_btn(
+                            "img-filter-unused",
+                            format!("Unused ({unused})"),
+                            state.image_filter == ImageFilter::Unused,
+                            ImageFilter::Unused,
+                            cx,
+                        ))
+                        .child(img_filter_btn(
                             "img-filter-dangling",
                             format!("Dangling ({dangling})"),
                             state.image_filter == ImageFilter::Dangling,
@@ -72,6 +92,12 @@ pub fn render_images(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) 
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child(render_search_filter_bar(
+                            "img-search-input",
+                            search_input,
+                            !state.image_search.trim().is_empty(),
+                            cx,
+                        ))
                         .child(
                             PaneButton::new(
                                 "img-sort-btn",
@@ -245,13 +271,20 @@ fn render_image_row(img: &ImageSummary, cx: &mut Context<crate::shell::AppRoot>)
                 .text_color(tokens.text_secondary)
                 .child(format_bytes_compact(img.size_bytes)),
         )
-        .child(div().w(px(110.0)).flex().gap(px(4.0)).child(if img.in_use {
-            StatusBadge::new("In Use", BadgeTone::Green)
-        } else if img.dangling {
-            StatusBadge::new("Dangling", BadgeTone::Amber)
-        } else {
-            StatusBadge::new("Unused", BadgeTone::Neutral)
-        }))
+        .child(
+            div()
+                .w(px(110.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(if img.in_use {
+                    StatusBadge::new("In Use", BadgeTone::Green)
+                } else if img.dangling {
+                    StatusBadge::new("Dangling", BadgeTone::Amber)
+                } else {
+                    StatusBadge::new("Unused", BadgeTone::Neutral)
+                }),
+        )
         .child(
             div()
                 .w(px(110.0))

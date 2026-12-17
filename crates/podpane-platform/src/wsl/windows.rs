@@ -1,7 +1,7 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::PlatformError;
 
@@ -11,18 +11,62 @@ use super::{WslProbeResult, parse_wsl_probe_output};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const COLD_START_POLL_ATTEMPTS: usize = 14;
 const COLD_START_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WSL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const WSL_START_TIMEOUT: Duration = Duration::from_secs(25);
+const WSL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn run_wsl(args: &[&str]) -> Result<Vec<u8>, PlatformError> {
-    let output = Command::new("wsl.exe")
+fn run_wsl_with_timeout(args: &[&str], timeout: Duration) -> Result<Vec<u8>, PlatformError> {
+    let mut child = Command::new("wsl.exe")
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    if !output.status.success() {
-        let stderr = decode_wsl_output(&output.stderr);
-        return Err(PlatformError::Wsl(stderr.trim().to_string()));
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(PlatformError::Wsl(format!(
+                    "wsl {} timed out after {}s",
+                    args.join(" "),
+                    timeout.as_secs()
+                )));
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        let msg = decode_wsl_output(&stderr);
+        return Err(PlatformError::Wsl(msg.trim().to_string()));
     }
-    Ok(output.stdout)
+    Ok(stdout)
 }
 
 fn run_wsl_script_stdin(distro: &str, script: &str) -> Result<Vec<u8>, PlatformError> {
@@ -64,19 +108,19 @@ fn validate_distro_exists(distro: &str) -> Result<(), PlatformError> {
 }
 
 pub fn list_distros() -> Result<Vec<WslDistroInfo>, PlatformError> {
-    let stdout = run_wsl(&["--list", "--verbose"])?;
+    let stdout = run_wsl_with_timeout(&["--list", "--verbose"], WSL_LIST_TIMEOUT)?;
     Ok(parse_wsl_list_verbose(&stdout))
 }
 
 pub fn start_distro(distro: &str) -> Result<(), PlatformError> {
     validate_distro_exists(distro)?;
-    let _ = run_wsl(&["-d", distro, "-e", "true"])?;
+    let _ = run_wsl_with_timeout(&["-d", distro, "-e", "true"], WSL_START_TIMEOUT)?;
     Ok(())
 }
 
 pub fn stop_distro(distro: &str) -> Result<(), PlatformError> {
     validate_distro_exists(distro)?;
-    let _ = run_wsl(&["--terminate", distro])?;
+    let _ = run_wsl_with_timeout(&["--terminate", distro], WSL_STOP_TIMEOUT)?;
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, TestSupportExt as _, div, px,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled,
+    TestSupportExt as _, deferred, div, px,
 };
 use podpane_core::model::{ContainerState, ContainerSummary};
 
@@ -40,11 +40,16 @@ fn render_container_card(
 ) -> AnyElement {
     let tokens = cx.podpane_theme().tokens.clone();
     let is_running = matches!(ctr.state, ContainerState::Running);
+    let pending_op = state.pending_container_ops.get(&ctr.id).copied();
+    let is_pending = pending_op.is_some();
     let menu_open = state.container_menu_open.as_ref() == Some(&ctr.id);
     let (tone, status_label) = container_status_badge(&ctr.state);
-    let badge_tone = badge_tone_from_status(tone);
+    let (badge_tone, badge_text) = if let Some(op) = pending_op {
+        (BadgeTone::Amber, op.label())
+    } else {
+        (badge_tone_from_status(tone), status_label)
+    };
 
-    let id_inspect = ctr.id.clone();
     let id_shell = ctr.id.clone();
     let name_shell = ctr.name.clone();
     let id_logs = ctr.id.clone();
@@ -64,12 +69,7 @@ fn render_container_card(
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .cursor_pointer()
         .hover(|s| s.border_color(tokens.line_strong))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |s, _| s.container_menu_open = None);
-            this.trigger_container_inspect(id_inspect.clone(), cx);
-        }))
         .child(
             div()
                 .w_full()
@@ -100,7 +100,7 @@ fn render_container_card(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .child(StatusBadge::new(status_label, badge_tone)),
+                        .child(StatusBadge::new(badge_text, badge_tone)),
                 ),
         )
         .child(
@@ -162,6 +162,7 @@ fn render_container_card(
                     ),
                     ctr.id.clone(),
                     is_running,
+                    is_pending,
                     cx,
                 ))
                 .child(
@@ -209,11 +210,14 @@ fn render_container_card(
                             format!("ctr-card-more-{}", ctr.id.as_str()),
                             ctr.id.clone(),
                             menu_open,
+                            is_pending,
                             cx,
                         )),
                 )
-                .when(menu_open, |footer| {
-                    footer.child(render_container_overflow_menu(ctr, state, cx))
+                .when(menu_open && !is_pending, |footer| {
+                    footer.child(
+                        deferred(render_container_overflow_menu(ctr, state, cx)).with_priority(20),
+                    )
                 }),
         )
         .into_any_element()

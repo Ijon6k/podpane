@@ -4,14 +4,15 @@ mod inspect_view;
 mod list_view;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt, div, px,
 };
 use podpane_core::model::{ContainerState, ContainerSummary};
 
-use crate::components::{BadgeTone, EmptyState, PaneButton, StatusTone};
+use crate::components::{BadgeTone, EmptyState, PaneButton, StatusTone, render_search_filter_bar};
 use crate::shell::ContainerBulkAction;
 use crate::state::{
     ActiveOverlay, AppRoute, AppState, ConfirmActionKind, ContainerStatusFilter, ContainerViewMode,
@@ -20,7 +21,11 @@ use crate::theme::PodpaneThemeExt;
 
 const MAX_RENDERED_CONTAINERS: usize = 120;
 
-pub fn render_containers(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) -> AnyElement {
+pub fn render_containers(
+    state: &AppState,
+    search_input: &Entity<InputState>,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> AnyElement {
     if let Some(inspect) = &state.inspected_container {
         return inspect_view::render_container_inspect(state, inspect, cx);
     }
@@ -117,6 +122,12 @@ pub fn render_containers(state: &AppState, cx: &mut Context<crate::shell::AppRoo
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child(render_search_filter_bar(
+                            "ctr-search-input",
+                            search_input,
+                            !state.container_search.trim().is_empty(),
+                            cx,
+                        ))
                         .when(!stack_names.is_empty(), |row| {
                             let next_stack = match &state.container_stack_filter {
                                 None => stack_names.first().cloned(),

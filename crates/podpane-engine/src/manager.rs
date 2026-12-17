@@ -35,7 +35,7 @@ use crate::podman::{CreatePodSpec, PodAction, PodmanEngine};
 use crate::pty::SessionMultiplexer;
 use crate::ssh::known_hosts::{default_known_hosts_path, trust_and_save_host_key};
 use crate::ssh::session::{SshConnectConfig, SshJumpTarget, SshRuntimeCredentials, SshSession};
-use crate::ssh::tunnel::TunnelRegistry;
+use crate::ssh::tunnel::{ActiveTunnelInfo, PortForwardSpec, TunnelRegistry};
 use crate::terminal::{TerminalLaunchSpec, TerminalRegistry, TerminalScreenSnapshot};
 use crate::transport::{
     SshSocketConnector, WslRelayConnector,
@@ -98,7 +98,7 @@ pub struct EngineManager {
     resolved_wsl_sockets: Mutex<HashMap<HostId, (String, RuntimeKind)>>,
     resolved_ssh_sockets: Mutex<HashMap<HostId, (String, RuntimeKind)>>,
     metric_cursors: Mutex<HashMap<HostId, HostMetricCursor>>,
-    pub tunnels: Mutex<TunnelRegistry>,
+    pub tunnels: tokio::sync::Mutex<TunnelRegistry>,
     pub multiplexer: Mutex<SessionMultiplexer>,
     pub terminals: TerminalRegistry,
     pub lock_on_host_switch: bool,
@@ -123,7 +123,7 @@ impl EngineManager {
             resolved_wsl_sockets: Mutex::new(HashMap::new()),
             resolved_ssh_sockets: Mutex::new(HashMap::new()),
             metric_cursors: Mutex::new(HashMap::new()),
-            tunnels: Mutex::new(TunnelRegistry::new()),
+            tunnels: tokio::sync::Mutex::new(TunnelRegistry::new()),
             multiplexer: Mutex::new(SessionMultiplexer::default()),
             terminals: TerminalRegistry::new(),
             lock_on_host_switch: true,
@@ -543,6 +543,7 @@ impl EngineManager {
     }
 
     pub fn stop_wsl_distro(&self, distro: &str) -> Result<(), Box<DiagnosticError>> {
+        self.close_all_ptys();
         stop_distro(distro).map_err(|e| {
             Box::new(diagnose_error(
                 distro,
@@ -555,9 +556,14 @@ impl EngineManager {
     }
 
     pub fn remove_host_resources(&self, host_id: &HostId) {
+        let host_for_tunnels = host_id.clone();
         self.runtime.block_on(async {
             self.cached_engines.lock().await.remove(host_id);
             self.ssh_sessions.lock().await.remove(host_id);
+            self.tunnels
+                .lock()
+                .await
+                .stop_all_for_host(&host_for_tunnels);
         });
         if let Ok(mut guard) = self.ephemeral_ssh_creds.lock() {
             guard.remove(host_id);
@@ -835,45 +841,8 @@ impl EngineManager {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalScreenSnapshot, EngineError> {
-        if let HostTransport::RemoteSsh {
-            alias,
-            hostname,
-            port,
-            user,
-            auth_method,
-            identity_file,
-            proxy_jump,
-            ..
-        } = &profile.transport
-        {
-            let ssh_session = self.runtime.block_on(async {
-                let existing = {
-                    let guard = self.ssh_sessions.lock().await;
-                    guard.get(&profile.id).cloned()
-                };
-                if let Some(s) = existing {
-                    return Ok::<Arc<SshSession>, EngineError>(s);
-                }
-                let cfg = build_ssh_connect_config(
-                    alias,
-                    hostname,
-                    *port,
-                    user,
-                    *auth_method,
-                    identity_file.as_deref(),
-                    proxy_jump.as_deref(),
-                );
-                let ephemeral = self
-                    .ephemeral_ssh_creds
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&profile.id).cloned());
-                let creds = NativeKeyringStore::new();
-                let connected = Arc::new(SshSession::connect(cfg, Some(&creds), ephemeral).await?);
-                let mut guard = self.ssh_sessions.lock().await;
-                guard.insert(profile.id.clone(), Arc::clone(&connected));
-                Ok(connected)
-            })?;
+        if let HostTransport::RemoteSsh { .. } = &profile.transport {
+            let ssh_session = self.runtime.block_on(self.get_or_connect_ssh(profile))?;
             return self.terminals.open_ssh(
                 &self.runtime,
                 slug,
@@ -1511,7 +1480,8 @@ impl EngineManager {
                 );
 
                 let mut containers = containers_res.unwrap_or_default();
-                let images = images_res.unwrap_or_default();
+                let mut images = images_res.unwrap_or_default();
+                recompute_image_in_use(&mut images, &containers);
                 let volumes = volumes_res.unwrap_or_default();
                 let networks = networks_res.unwrap_or_default();
 
@@ -1866,43 +1836,9 @@ impl EngineManager {
                 ))
             }
             HostTransport::RemoteSsh {
-                alias,
-                hostname,
-                port,
-                user,
-                auth_method,
-                identity_file,
-                proxy_jump,
-                socket_path,
+                user, socket_path, ..
             } => {
-                let existing = {
-                    let guard = self.ssh_sessions.lock().await;
-                    guard.get(&profile.id).cloned()
-                };
-                let session = if let Some(s) = existing {
-                    s
-                } else {
-                    let cfg = build_ssh_connect_config(
-                        alias,
-                        hostname,
-                        *port,
-                        user,
-                        *auth_method,
-                        identity_file.as_deref(),
-                        proxy_jump.as_deref(),
-                    );
-                    let ephemeral = self
-                        .ephemeral_ssh_creds
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(&profile.id).cloned());
-                    let creds = NativeKeyringStore::new();
-                    let cred_ref: Option<&dyn CredentialStore> = Some(&creds);
-                    let connected = Arc::new(SshSession::connect(cfg, cred_ref, ephemeral).await?);
-                    let mut guard = self.ssh_sessions.lock().await;
-                    guard.insert(profile.id.clone(), Arc::clone(&connected));
-                    connected
-                };
+                let session = self.get_or_connect_ssh(profile).await?;
 
                 let (remote_sock, resolved_runtime) = if let Some(sock) = socket_path {
                     (sock.clone(), profile.runtime)
@@ -2364,6 +2300,166 @@ fn endpoint_string(transport: &HostTransport) -> String {
         } => {
             let sock = socket_path.as_deref().unwrap_or("/var/run/docker.sock");
             format!("ssh://{user}@{hostname}:{port}{sock}")
+        }
+    }
+}
+
+impl EngineManager {
+    async fn get_or_connect_ssh(
+        &self,
+        profile: &HostProfile,
+    ) -> Result<Arc<SshSession>, EngineError> {
+        let HostTransport::RemoteSsh {
+            alias,
+            hostname,
+            port,
+            user,
+            auth_method,
+            identity_file,
+            proxy_jump,
+            ..
+        } = &profile.transport
+        else {
+            return Err(EngineError::InvalidInput(
+                "host does not use RemoteSsh transport".to_string(),
+            ));
+        };
+
+        let existing = {
+            let guard = self.ssh_sessions.lock().await;
+            guard.get(&profile.id).cloned()
+        };
+        if let Some(s) = existing {
+            if !s.is_closed().await {
+                return Ok(s);
+            }
+            tracing::warn!(host = %profile.label, "cached SSH session closed; reconnecting");
+            self.ssh_sessions.lock().await.remove(&profile.id);
+        }
+
+        let cfg = build_ssh_connect_config(
+            alias,
+            hostname,
+            *port,
+            user,
+            *auth_method,
+            identity_file.as_deref(),
+            proxy_jump.as_deref(),
+        );
+        let ephemeral = self
+            .ephemeral_ssh_creds
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&profile.id).cloned());
+        let creds = NativeKeyringStore::new();
+        let connected = Arc::new(SshSession::connect(cfg, Some(&creds), ephemeral).await?);
+        let mut guard = self.ssh_sessions.lock().await;
+        guard.insert(profile.id.clone(), Arc::clone(&connected));
+        Ok(connected)
+    }
+
+    pub fn start_ssh_tunnel(
+        &self,
+        profile: &HostProfile,
+        tunnel_id: &str,
+        preferred_local_port: u16,
+        remote_port: u16,
+    ) -> Result<ActiveTunnelInfo, EngineError> {
+        if !profile.is_remote_ssh() {
+            return Err(EngineError::InvalidInput(
+                "local SSH port forwarding is only available for Remote SSH hosts".to_string(),
+            ));
+        }
+        let tunnel_id_owned = tunnel_id.to_string();
+        self.runtime.block_on(async {
+            let session = self.get_or_connect_ssh(profile).await?;
+            let spec = PortForwardSpec {
+                id: tunnel_id_owned.clone(),
+                host_id: profile.id.clone(),
+                local_port: preferred_local_port,
+                remote_host: "127.0.0.1".to_string(),
+                remote_port,
+            };
+            let local_port = self
+                .tunnels
+                .lock()
+                .await
+                .start_tunnel(spec, session)
+                .await?;
+            Ok(ActiveTunnelInfo {
+                id: tunnel_id_owned,
+                local_port,
+                remote_port,
+            })
+        })
+    }
+
+    pub fn stop_ssh_tunnel(&self, tunnel_id: &str) -> bool {
+        self.runtime
+            .block_on(async { self.tunnels.lock().await.stop_tunnel_async(tunnel_id).await })
+    }
+
+    pub fn stop_all_ssh_tunnels(&self, host_id: &HostId) -> usize {
+        self.runtime
+            .block_on(async { self.tunnels.lock().await.stop_all_for_host(host_id) })
+    }
+
+    pub fn active_ssh_tunnels(&self, host_id: &HostId) -> Vec<ActiveTunnelInfo> {
+        self.runtime.block_on(async {
+            self.tunnels
+                .lock()
+                .await
+                .active_for_host(host_id)
+                .into_iter()
+                .map(|s| ActiveTunnelInfo {
+                    id: s.id,
+                    local_port: s.local_port,
+                    remote_port: s.remote_port,
+                })
+                .collect()
+        })
+    }
+}
+
+fn normalize_image_ref(raw: &str) -> &str {
+    raw.strip_prefix("docker.io/library/")
+        .or_else(|| raw.strip_prefix("docker.io/"))
+        .unwrap_or(raw)
+}
+
+pub fn image_matches_container(img: &ImageSummary, container_image: &str) -> bool {
+    let c_raw = container_image.trim();
+    if c_raw.is_empty() {
+        return false;
+    }
+    let id_hex = img.id.0.strip_prefix("sha256:").unwrap_or(&img.id.0);
+    let c_hex = c_raw.strip_prefix("sha256:").unwrap_or(c_raw);
+    if c_raw == img.id.0 || (!id_hex.is_empty() && (c_hex == id_hex || id_hex.starts_with(c_hex))) {
+        return true;
+    }
+    if img.repository == "<none>" || img.repository.is_empty() {
+        return false;
+    }
+    let full = format!("{}:{}", img.repository, img.tag);
+    let norm_full = normalize_image_ref(&full);
+    let norm_c = normalize_image_ref(c_raw);
+    if c_raw == full || norm_c == norm_full {
+        return true;
+    }
+    if img.tag == "latest" {
+        let norm_repo = normalize_image_ref(&img.repository);
+        return c_raw == img.repository || norm_c == norm_repo;
+    }
+    false
+}
+
+pub fn recompute_image_in_use(images: &mut [ImageSummary], containers: &[ContainerSummary]) {
+    for img in images {
+        if containers
+            .iter()
+            .any(|c| image_matches_container(img, &c.image))
+        {
+            img.in_use = true;
         }
     }
 }

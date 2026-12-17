@@ -206,19 +206,46 @@ pub fn render_connect_host(
                                         )
                                     }),
                             )
+                            .child(labeled_field(
+                                "Name / Alias (optional)",
+                                Input::new(&alias_input),
+                            ))
                             .child(
                                 div()
                                     .flex()
-                                    .gap(px(10.0))
-                                    .child(labeled_field("Host Alias", Input::new(&alias_input)))
-                                    .child(labeled_field("Host / IP", Input::new(&host_input)))
+                                    .items_end()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
-                                            .w(px(76.0))
+                                            .w(px(124.0))
+                                            .child(labeled_field("Target Username *", Input::new(&user_input))),
+                                    )
+                                    .child(
+                                        div()
+                                            .pb(px(7.0))
+                                            .text_size(px(13.0))
+                                            .font_family("JetBrains Mono")
+                                            .text_color(tokens.text_muted)
+                                            .child("@"),
+                                    )
+                                    .child(labeled_field(
+                                        "Target Host / IP *",
+                                        Input::new(&host_input),
+                                    ))
+                                    .child(
+                                        div()
+                                            .pb(px(7.0))
+                                            .text_size(px(13.0))
+                                            .font_family("JetBrains Mono")
+                                            .text_color(tokens.text_muted)
+                                            .child(":"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(68.0))
                                             .child(labeled_field("Port", Input::new(&port_input))),
                                     ),
                             )
-                            .child(labeled_field("Username", Input::new(&user_input)))
                             .child(
                                 div()
                                     .flex()
@@ -441,39 +468,46 @@ pub fn render_connect_host(
                         .border_color(tokens.line_hairline)
                         .flex()
                         .items_center()
-                        .justify_end()
+                        .justify_between()
                         .gap(px(8.0))
                         .child(
-                            PaneButton::new("connect-host-cancel", "Cancel")
-                                .secondary()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_ssh_secret_inputs(window, cx);
-                                    this.state.update(cx, |s, _| {
-                                        s.close_overlay();
-                                        s.ssh_test_feedback = None;
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .when(state.connect_mode == ConnectHostMode::RemoteSsh, |footer| {
-                            footer.child(
-                                PaneButton::new(
-                                    "connect-host-test",
-                                    if state.ssh_testing {
-                                        "Testing..."
-                                    } else {
-                                        "Test Connection"
-                                    },
+                            div().when(state.connect_mode == ConnectHostMode::RemoteSsh, |left| {
+                                left.child(
+                                    PaneButton::new(
+                                        "connect-host-test",
+                                        if state.ssh_testing {
+                                            "Testing..."
+                                        } else {
+                                            "Test Connection"
+                                        },
+                                    )
+                                    .secondary()
+                                    .disabled(state.ssh_testing)
+                                    .icon(IconName::ShieldCheck)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_ssh_test(cx);
+                                    })),
                                 )
-                                .secondary()
-                                .disabled(state.ssh_testing)
-                                .icon(IconName::ShieldCheck)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_ssh_test(cx);
-                                })),
-                            )
-                        })
+                            }),
+                        )
                         .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    PaneButton::new("connect-host-cancel", "Cancel")
+                                        .secondary()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_ssh_secret_inputs(window, cx);
+                                            this.state.update(cx, |s, _| {
+                                                s.close_overlay();
+                                                s.ssh_test_feedback = None;
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                             PaneButton::new("connect-host-save", "Add Host")
                                 .primary()
                                 .disabled(state.ssh_testing)
@@ -565,6 +599,7 @@ pub fn render_connect_host(
                                     cx.notify();
                                 })),
                         ),
+                ),
                 ),
         )
         .into_any_element()

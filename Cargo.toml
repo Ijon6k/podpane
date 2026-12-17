@@ -49,6 +49,7 @@ russh-sftp = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 portable-pty = "0.8"
 vt100 = "0.15"
+socket2 = "0.5"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

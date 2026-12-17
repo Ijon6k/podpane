@@ -1,12 +1,15 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt, div, px,
 };
 use podpane_core::model::{VolumeFileKind, VolumeSummary};
 
-use crate::components::{EmptyState, IconButton, PaneButton, SectionCard};
+use crate::components::{
+    EmptyState, IconButton, PaneButton, SectionCard, render_search_filter_bar,
+};
 use crate::features::containers::format_bytes_compact;
 use crate::icons::lucide_icon;
 use crate::state::{ActiveOverlay, AppState, ConfirmActionKind, VolumeFilter, VolumeModalTab};
@@ -14,7 +17,11 @@ use crate::theme::PodpaneThemeExt;
 
 const MAX_RENDERED_VOLUMES: usize = 120;
 
-pub fn render_volumes(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) -> AnyElement {
+pub fn render_volumes(
+    state: &AppState,
+    search_input: &Entity<InputState>,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> AnyElement {
     if let Some(volume_name) = &state.browsed_volume {
         return render_volume_browser(state, volume_name, cx);
     }
@@ -46,6 +53,12 @@ pub fn render_volumes(state: &AppState, cx: &mut Context<crate::shell::AppRoot>)
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child(render_search_filter_bar(
+                            "vol-search-input",
+                            search_input,
+                            !state.volume_search.trim().is_empty(),
+                            cx,
+                        ))
                         .child(vol_filter_btn(
                             "vol-filter-all",
                             format!("All ({total})"),
@@ -73,6 +86,12 @@ pub fn render_volumes(state: &AppState, cx: &mut Context<crate::shell::AppRoot>)
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child(render_search_filter_bar(
+                            "vol-search-input",
+                            search_input,
+                            !state.volume_search.trim().is_empty(),
+                            cx,
+                        ))
                         .child(
                             PaneButton::new("volumes-restore-btn", "Restore Archive")
                                 .secondary()

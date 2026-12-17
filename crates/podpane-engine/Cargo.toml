@@ -30,6 +30,7 @@ russh-sftp.workspace = true
 reqwest.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
+socket2.workspace = true
 
 [lints]
 workspace = true

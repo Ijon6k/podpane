@@ -162,6 +162,7 @@ pub struct AppSettings {
     pub terminal: TerminalSettings,
     pub system: SystemSettings,
     pub updates: UpdateSettings,
+    pub saved_hosts: Vec<crate::model::HostProfile>,
 }
 
 impl Default for AppSettings {
@@ -174,6 +175,7 @@ impl Default for AppSettings {
             terminal: TerminalSettings::default(),
             system: SystemSettings::default(),
             updates: UpdateSettings::default(),
+            saved_hosts: Vec::new(),
         }
     }
 }
@@ -277,6 +279,40 @@ mod tests {
 
         let loaded = load_settings_or_default(&path);
         assert_eq!(loaded, settings);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_ssh_hosts_persist_without_secrets() {
+        let dir = std::env::temp_dir().join(format!("podpane-hosts-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+
+        let mut settings = AppSettings::default();
+        settings.saved_hosts.push(crate::model::HostProfile::new(
+            crate::model::HostId::new("ssh-home"),
+            "homeserver",
+            crate::model::RuntimeKind::Docker,
+            crate::model::HostTransport::RemoteSsh {
+                alias: "homeserver".to_string(),
+                hostname: "192.168.1.44".to_string(),
+                port: 22,
+                user: "pixy".to_string(),
+                auth_method: crate::model::SshAuthMethod::Password,
+                identity_file: None,
+                proxy_jump: None,
+                socket_path: None,
+            },
+        ));
+
+        save_settings_atomic(&path, &settings).expect("save with saved_hosts should succeed");
+        let raw = fs::read_to_string(&path).expect("settings file should be readable");
+        assert!(!raw.contains("123456"));
+        assert!(raw.contains("homeserver"));
+
+        let loaded = load_settings_or_default(&path);
+        assert_eq!(loaded.saved_hosts.len(), 1);
+        assert_eq!(loaded.saved_hosts[0].label, "homeserver");
 
         let _ = fs::remove_dir_all(&dir);
     }

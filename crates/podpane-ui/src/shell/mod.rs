@@ -5,7 +5,7 @@ pub mod terminal_view;
 pub mod title_bar;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -22,7 +22,9 @@ pub enum ContainerBulkAction {
     Restart,
 }
 
-use crate::components::{BadgeTone, IconButton, PaneButton, StatusBadge, WriteLockPill};
+use crate::components::{
+    BadgeTone, IconButton, PaneButton, StatusBadge, WriteLockPill, render_toast_stack,
+};
 use crate::features::{
     containers::render_containers, deploy::render_deploy, home::render_home, images::render_images,
     monitoring::render_monitoring, networks::render_networks, pods::render_pods,
@@ -109,6 +111,24 @@ impl AppRoot {
         });
         let workload_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, image, port..."));
+        cx.subscribe_in(
+            &workload_search_input,
+            window,
+            |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().to_string();
+                    this.state.update(cx, |s, _| match s.active_route {
+                        AppRoute::Containers => s.container_search = query,
+                        AppRoute::Images => s.image_search = query,
+                        AppRoute::Volumes => s.volume_search = query,
+                        AppRoute::Networks => s.network_search = query,
+                        _ => {}
+                    });
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         let pull_image_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("nginx:alpine or ghcr.io/org/app:v1")
         });
@@ -253,7 +273,9 @@ impl Render for AppRoot {
 
         let body_content = match state_snapshot.active_route {
             AppRoute::Home => render_home(&state_snapshot, cx),
-            AppRoute::Containers => render_containers(&state_snapshot, cx),
+            AppRoute::Containers => {
+                render_containers(&state_snapshot, &self.workload_search_input, cx)
+            }
             AppRoute::PodsQuadlets => render_pods(&state_snapshot, cx),
             AppRoute::Deploy => render_deploy(
                 &state_snapshot,
@@ -261,13 +283,14 @@ impl Render for AppRoot {
                 &self.compose_new_file_input,
                 cx,
             ),
-            AppRoute::Images => render_images(&state_snapshot, cx),
-            AppRoute::Volumes => render_volumes(&state_snapshot, cx),
-            AppRoute::Networks => render_networks(&state_snapshot, cx),
+            AppRoute::Images => render_images(&state_snapshot, &self.workload_search_input, cx),
+            AppRoute::Volumes => render_volumes(&state_snapshot, &self.workload_search_input, cx),
+            AppRoute::Networks => render_networks(&state_snapshot, &self.workload_search_input, cx),
             AppRoute::Monitoring => render_monitoring(&state_snapshot, cx),
             AppRoute::Topology => render_topology(&state_snapshot, cx),
             AppRoute::Settings(tab) => render_settings(&state_snapshot, tab, &overlay_inputs, cx),
         };
+        let toasts = render_toast_stack(&state_snapshot, cx);
 
         let is_topology = state_snapshot.active_route == AppRoute::Topology;
         let title_bar = title_bar::render_window_title_bar(&state_snapshot, cx).into_any_element();
@@ -593,5 +616,6 @@ impl Render for AppRoot {
                     ),
             )
             .when_some(overlay, |root, ov| root.child(ov))
+            .when_some(toasts, |root, ts| root.child(ts))
     }
 }

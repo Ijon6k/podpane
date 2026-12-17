@@ -16,8 +16,9 @@ use podpane_engine::{SessionKey, SessionKind, TopologyMode};
 use podpane_platform::AppPaths;
 use podpane_ui::state::{
     ActiveOverlay, ActivityTab, AppRoute, ContainerSortField, ContainerViewMode, DeploySubTab,
-    ImageSortField, MetricsWindow, MonitoringSubTab, NotificationSeverity, PodsSubTab, SettingsTab,
-    StackFileItem, StackFolderItem, StackSourceKind, format_utc_hms, strip_ansi_codes,
+    ImageFilter, ImageSortField, MetricsWindow, MonitoringSubTab, NotificationSeverity,
+    PendingContainerOp, PodsSubTab, SettingsTab, StackFileItem, StackFolderItem, StackSourceKind,
+    format_utc_hms, strip_ansi_codes,
 };
 use podpane_ui::theme::PodpaneThemeExt;
 use podpane_ui::{AppRoot, apply_theme, bind_default_keys};
@@ -1377,6 +1378,125 @@ fn containers_start_stop_and_three_dot_menu_work_in_list_and_grid_views(cx: &mut
             root.read(cx).state().read(cx).active_overlay,
             ActiveOverlay::ConfirmAction
         );
+        window.press("escape", cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn containers_row_click_disabled_optimistic_toast_image_unused_and_ssh_prompt_work(
+    cx: &mut TestAppContext,
+) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("nav-containers", cx);
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.containers = vec![ContainerSummary::new(
+                    ContainerId::new("c1"),
+                    "web-app",
+                    "nginx:alpine",
+                    ContainerState::Running,
+                )];
+                s.images = vec![
+                    {
+                        let mut img = ImageSummary::new(
+                            ImageId("img-used".to_string()),
+                            "nginx",
+                            "alpine",
+                            12_000,
+                        );
+                        img.in_use = true;
+                        img
+                    },
+                    ImageSummary::new(ImageId("img-unused".to_string()), "ubuntu", "24.04", 24_000),
+                    {
+                        let mut img = ImageSummary::new(
+                            ImageId("img-dang".to_string()),
+                            "<none>",
+                            "<none>",
+                            8_000,
+                        );
+                        img.dangling = true;
+                        img
+                    },
+                ];
+            });
+        });
+        window.render_frame(cx);
+
+        // Search bar renders on Containers page
+        assert!(window.find("ctr-search-input").bounds().size.width > px(0.0));
+
+        // Clicking row does NOT open inspect anymore
+        window.click("ctr-row-c1", cx);
+        assert!(root.read(cx).state().read(cx).inspected_container.is_none());
+
+        // Inspect is accessible via the 3-dot overflow menu
+        window.click("ctr-more-c1", cx);
+        window.click("ctr-menu-inspect-c1", cx);
+        assert!(root.read(cx).state().read(cx).inspected_container.is_some());
+        window.click("ctr-back-btn", cx);
+
+        // Optimistic pending operation disables row actions and ToastStack renders & dismisses
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.pending_container_ops
+                    .insert(ContainerId::new("c1"), PendingContainerOp::Stopping);
+                s.start_background_task("t-stop-c1", "Stopping web-app", "Executing on local...");
+                s.finish_background_task_success("t-stop-c1", "Stopped web-app", None);
+            });
+        });
+        window.render_frame(cx);
+        assert!(window.find("toast-t-stop-c1").bounds().size.width > px(0.0));
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.pending_container_ops.clear();
+                s.dismiss_toast("t-stop-c1");
+            });
+        });
+        window.render_frame(cx);
+        assert!(root.read(cx).state().read(cx).toasts.is_empty());
+
+        // Images page has Unused filter tab + SearchFilterBar
+        window.click("nav-images", cx);
+        assert!(window.find("img-search-input").bounds().size.width > px(0.0));
+        window.click("img-filter-unused", cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).image_filter,
+            ImageFilter::Unused
+        );
+        assert_eq!(root.read(cx).state().read(cx).filtered_images().len(), 1);
+        assert_eq!(
+            root.read(cx).state().read(cx).filtered_images()[0].id,
+            ImageId("img-unused".to_string())
+        );
+
+        // SSH password prompt overlay renders for saved SSH hosts
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.hosts.push(HostProfile::new(
+                    HostId::new("ssh-saved"),
+                    "homeserver",
+                    RuntimeKind::Docker,
+                    HostTransport::RemoteSsh {
+                        alias: "homeserver".to_string(),
+                        hostname: "192.168.1.44".to_string(),
+                        port: 22,
+                        user: "pixy".to_string(),
+                        auth_method: SshAuthMethod::Password,
+                        identity_file: None,
+                        proxy_jump: None,
+                        socket_path: None,
+                    },
+                ));
+                s.ssh_password_prompt_host_id = Some(HostId::new("ssh-saved"));
+                s.active_overlay = ActiveOverlay::SshPasswordPrompt;
+            });
+        });
+        window.render_frame(cx);
+        assert!(window.find("ssh-password-prompt-modal").bounds().size.width > px(0.0));
         window.press("escape", cx);
     })
     .unwrap();

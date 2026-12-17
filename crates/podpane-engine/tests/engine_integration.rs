@@ -1605,3 +1605,68 @@ fn vt100_terminal_screen_buffer_renders_inline_prompts_and_ansi_colors() {
     assert!(!snap2.alive);
     assert!(snap2.revision > rev_before);
 }
+
+#[test]
+fn recompute_image_in_use_and_ssh_port_forward_command_accuracy() {
+    use podpane_core::model::{
+        ContainerId, ContainerState, ContainerSummary, ImageId, ImageSummary,
+    };
+    use podpane_engine::{recompute_image_in_use, ssh_port_forward_command};
+
+    let mut images = vec![
+        ImageSummary::new(
+            ImageId("sha256:aaa111".to_string()),
+            "nginx",
+            "alpine",
+            10_000,
+        ),
+        ImageSummary::new(
+            ImageId("sha256:bbb222".to_string()),
+            "docker.io/library/redis",
+            "latest",
+            20_000,
+        ),
+        ImageSummary::new(
+            ImageId("sha256:ccc333".to_string()),
+            "ubuntu",
+            "24.04",
+            30_000,
+        ),
+    ];
+    let mut dangling = ImageSummary::new(
+        ImageId("sha256:ddd444".to_string()),
+        "<none>",
+        "<none>",
+        40_000,
+    );
+    dangling.dangling = true;
+    images.push(dangling);
+
+    let containers = vec![
+        ContainerSummary::new(
+            ContainerId::new("c1"),
+            "web",
+            "docker.io/library/nginx:alpine",
+            ContainerState::Running,
+        ),
+        ContainerSummary::new(
+            ContainerId::new("c2"),
+            "cache",
+            "redis",
+            ContainerState::Exited {
+                exit_code: 0,
+                oom_killed: false,
+            },
+        ),
+    ];
+
+    recompute_image_in_use(&mut images, &containers);
+    assert!(images[0].in_use);
+    assert!(images[1].in_use);
+    assert!(!images[2].in_use && !images[2].dangling);
+    assert!(!images[3].in_use && images[3].dangling);
+
+    let cmd = ssh_port_forward_command("pixy", "192.168.1.44", 22, 3000, 3000);
+    assert!(cmd.contains("127.0.0.1:3000:127.0.0.1:3000"));
+    assert!(cmd.contains("pixy@192.168.1.44"));
+}

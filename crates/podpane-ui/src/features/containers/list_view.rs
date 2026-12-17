@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, TestSupportExt as _, div, px,
+    StatefulInteractiveElement, Styled, TestSupportExt as _, deferred, div, px,
 };
 use podpane_core::model::{ContainerState, ContainerSummary};
 use podpane_engine::{SessionKey, SessionKind};
@@ -165,13 +165,18 @@ fn render_container_row(
     let tokens = cx.podpane_theme().tokens.clone();
     let is_selected = state.selected_containers.contains(ctr.id.as_str());
     let is_running = matches!(ctr.state, ContainerState::Running);
+    let pending_op = state.pending_container_ops.get(&ctr.id).copied();
+    let is_pending = pending_op.is_some();
     let menu_open = state.container_menu_open.as_ref() == Some(&ctr.id);
     let (tone, status_label) = container_status_badge(&ctr.state);
-    let badge_tone = badge_tone_from_status(tone);
+    let (badge_tone, badge_text) = if let Some(op) = pending_op {
+        (BadgeTone::Amber, op.label())
+    } else {
+        (badge_tone_from_status(tone), status_label)
+    };
     let port_text = format_ports_compact(&ctr.ports);
 
     let id_check = ctr.id.clone();
-    let id_inspect = ctr.id.clone();
     let id_shell = ctr.id.clone();
     let name_shell = ctr.name.clone();
     let id_logs = ctr.id.clone();
@@ -194,12 +199,7 @@ fn render_container_row(
         .flex()
         .items_center()
         .gap(px(10.0))
-        .cursor_pointer()
         .hover(|s| s.bg(tokens.bg_hover))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |s, _| s.container_menu_open = None);
-            this.trigger_container_inspect(id_inspect.clone(), cx);
-        }))
         .child(
             div()
                 .id(format!("ctr-check-{}", ctr.id.as_str()))
@@ -292,7 +292,9 @@ fn render_container_row(
         .child(
             div()
                 .w(px(90.0))
-                .child(StatusBadge::new(status_label, badge_tone)),
+                .flex()
+                .items_center()
+                .child(StatusBadge::new(badge_text, badge_tone)),
         )
         .child(
             div()
@@ -309,6 +311,7 @@ fn render_container_row(
                     ),
                     ctr.id.clone(),
                     is_running,
+                    is_pending,
                     cx,
                 ))
                 .child(
@@ -337,10 +340,13 @@ fn render_container_row(
                     format!("ctr-more-{}", ctr.id.as_str()),
                     ctr.id.clone(),
                     menu_open,
+                    is_pending,
                     cx,
                 ))
-                .when(menu_open, |cell| {
-                    cell.child(render_container_overflow_menu(ctr, state, cx))
+                .when(menu_open && !is_pending, |cell| {
+                    cell.child(
+                        deferred(render_container_overflow_menu(ctr, state, cx)).with_priority(20),
+                    )
                 }),
         )
         .into_any_element()

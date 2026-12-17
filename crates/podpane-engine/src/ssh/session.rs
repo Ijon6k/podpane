@@ -10,6 +10,7 @@ use podpane_platform::ssh::{
 use russh::ChannelMsg;
 use russh::client::{self, Config, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyBase64, load_secret_key};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
@@ -190,6 +191,22 @@ impl std::fmt::Debug for SshSession {
 }
 
 impl SshSession {
+    fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
+        // OxideTerm-aligned OS TCP keepalive so NAT gateways/firewalls observe periodic
+        // liveness and dead connections fail promptly instead of waiting hours.
+        let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(30));
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "netbsd",
+            target_os = "windows",
+        ))]
+        let keepalive = keepalive.with_interval(Duration::from_secs(10));
+        let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    }
+
     pub async fn connect(
         config: SshConnectConfig,
         credentials: Option<&dyn CredentialStore>,
@@ -197,8 +214,10 @@ impl SshSession {
     ) -> Result<Self, EngineError> {
         let mut russh_cfg = Config {
             inactivity_timeout: None,
-            keepalive_interval: Some(Duration::from_secs(config.keepalive_secs.max(5))),
+            keepalive_interval: Some(Duration::from_secs(config.keepalive_secs.clamp(5, 30))),
             keepalive_max: 3,
+            window_size: 32 * 1024 * 1024,
+            maximum_packet_size: 256 * 1024,
             preferred: russh::Preferred::DEFAULT,
             ..Default::default()
         };
@@ -264,6 +283,7 @@ impl SshSession {
                 }
             };
             let _ = tcp_stream.set_nodelay(true);
+            Self::configure_tcp_keepalive(&tcp_stream);
             tracing::info!(host = %config.hostname, port = config.port, "TCP connected; starting SSH handshake");
 
             let connect_res = tokio::time::timeout(
@@ -680,6 +700,10 @@ impl SshSession {
             "{}@{}:{}",
             self.config.user, self.config.hostname, self.config.port
         )
+    }
+
+    pub async fn is_closed(&self) -> bool {
+        self.handle.lock().await.is_closed()
     }
 
     pub async fn send_keepalive(&self) -> Result<(), EngineError> {

@@ -15,6 +15,7 @@ pub fn render_start_stop_icon_btn(
     id: impl Into<ElementId>,
     ctr_id: podpane_core::model::ContainerId,
     is_running: bool,
+    disabled: bool,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> AnyElement {
     let tokens = cx.podpane_theme().tokens.clone();
@@ -36,18 +37,23 @@ pub fn render_start_stop_icon_btn(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.opacity(0.85))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            let action = if is_running {
-                ContainerBulkAction::Stop
-            } else {
-                ContainerBulkAction::Start
-            };
-            this.trigger_containers_action(vec![ctr_id.clone()], action, cx);
-        }))
-        .child(if is_running {
+        .when(disabled, |d| d.opacity(0.45))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let action = if is_running {
+                        ContainerBulkAction::Stop
+                    } else {
+                        ContainerBulkAction::Start
+                    };
+                    this.trigger_containers_action(vec![ctr_id.clone()], action, cx);
+                }))
+        })
+        .child(if disabled {
+            lucide_icon(IconName::LoaderCircle, px(12.0), tokens.text_muted).into_any_element()
+        } else if is_running {
             div()
                 .w(px(9.0))
                 .h(px(9.0))
@@ -64,6 +70,7 @@ pub fn render_more_menu_trigger(
     id: impl Into<ElementId>,
     ctr_id: podpane_core::model::ContainerId,
     is_open: bool,
+    disabled: bool,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> AnyElement {
     let tokens = &cx.podpane_theme().tokens;
@@ -87,19 +94,22 @@ pub fn render_more_menu_trigger(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(tokens.bg_hover))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            this.state.update(cx, |s, _| {
-                if s.container_menu_open.as_ref() == Some(&ctr_id) {
-                    s.container_menu_open = None;
-                } else {
-                    s.container_menu_open = Some(ctr_id.clone());
-                }
-            });
-            cx.notify();
-        }))
+        .when(disabled, |d| d.opacity(0.45))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(tokens.bg_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.state.update(cx, |s, _| {
+                        if s.container_menu_open.as_ref() == Some(&ctr_id) {
+                            s.container_menu_open = None;
+                        } else {
+                            s.container_menu_open = Some(ctr_id.clone());
+                        }
+                    });
+                    cx.notify();
+                }))
+        })
         .child(lucide_icon(
             IconName::EllipsisVertical,
             px(13.0),

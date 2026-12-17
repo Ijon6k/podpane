@@ -1,18 +1,25 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt, div, px,
 };
 use podpane_core::model::{NetworkDriver, NetworkId, NetworkSummary};
 
-use crate::components::{EmptyState, IconButton, PaneButton, SectionCard};
+use crate::components::{
+    EmptyState, IconButton, PaneButton, SectionCard, render_search_filter_bar,
+};
 use crate::state::{ActiveOverlay, AppState, ConfirmActionKind};
 use crate::theme::PodpaneThemeExt;
 
 const MAX_RENDERED_NETWORKS: usize = 120;
 
-pub fn render_networks(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) -> AnyElement {
+pub fn render_networks(
+    state: &AppState,
+    search_input: &Entity<InputState>,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> AnyElement {
     if let Some(net_id) = &state.inspected_network
         && let Some(network) = state.networks.iter().find(|n| &n.id == net_id)
     {
@@ -40,16 +47,28 @@ pub fn render_networks(state: &AppState, cx: &mut Context<crate::shell::AppRoot>
                         .child(format!("{} container networks", state.networks.len())),
                 )
                 .child(
-                    PaneButton::new("networks-create-btn", "Create Network")
-                        .primary()
-                        .compact_height()
-                        .icon(IconName::Plus)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |s, _| {
-                                s.active_overlay = ActiveOverlay::CreateNetwork;
-                            });
-                            cx.notify();
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(render_search_filter_bar(
+                            "net-search-input",
+                            search_input,
+                            !state.network_search.trim().is_empty(),
+                            cx,
+                        ))
+                        .child(
+                            PaneButton::new("networks-create-btn", "Create Network")
+                                .primary()
+                                .compact_height()
+                                .icon(IconName::Plus)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, _| {
+                                        s.active_overlay = ActiveOverlay::CreateNetwork;
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
         .when(filtered.is_empty(), |col| {

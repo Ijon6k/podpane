@@ -42,7 +42,7 @@ pub fn render_port_popover(
         .items_center()
         .justify_center()
         .child(
-            overlay_card_shell(cx, px(460.0))
+            overlay_card_shell(cx, px(520.0))
                 .id("port-forward-popover")
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
@@ -78,18 +78,34 @@ pub fn render_port_popover(
                         .flex_col()
                         .gap(px(8.0))
                         .children(container.ports.iter().map(|port| {
-                            let tunnel_key =
-                                format!("{}:{}", container.id.as_str(), port.container_port);
-                            let forwarded_local = state.active_ssh_tunnels.get(&tunnel_key).copied();
-                            let local_port = if port.host_port > 0 {
+                            // On a remote host, published container traffic is exposed on `port.host_port`.
+                            // Falling back to `port.container_port` only makes sense when `host_port == 0`.
+                            let remote_target_port = if port.host_port > 0 {
                                 port.host_port
                             } else {
                                 port.container_port
                             };
+                            let tunnel_key = format!(
+                                "{}:{}:{}",
+                                container.id.as_str(),
+                                remote_target_port,
+                                port.container_port
+                            );
+                            let active_tunnel = state.active_ssh_tunnels.get(&tunnel_key).cloned();
+                            let local_port = active_tunnel
+                                .as_ref()
+                                .map_or(remote_target_port, |info| info.local_port);
                             let local_url = format!("http://127.0.0.1:{local_port}");
                             let ssh_cmd = ssh_info.as_ref().map(|(u, h, p)| {
-                                ssh_port_forward_command(u, h, *p, local_port, port.container_port)
+                                ssh_port_forward_command(
+                                    u,
+                                    h,
+                                    *p,
+                                    local_port,
+                                    remote_target_port,
+                                )
                             });
+                            let container_name = container.name.clone();
 
                             div()
                                 .p(px(10.0))
@@ -112,17 +128,20 @@ pub fn render_port_popover(
                                                 .text_size(px(12.0))
                                                 .text_color(tokens.text_primary)
                                                 .child(format!(
-                                                    "{local_port}:{} / {}",
+                                                    "{remote_target_port}:{} / {}",
                                                     port.container_port, port.protocol
                                                 )),
                                         )
-                                        .when_some(forwarded_local, |col, lp| {
+                                        .when_some(active_tunnel.clone(), |col, info| {
                                             col.child(
                                                 div()
                                                     .font_family("JetBrains Mono")
                                                     .text_size(px(11.0))
                                                     .text_color(tokens.status_green)
-                                                    .child(format!("Tunnel active on 127.0.0.1:{lp}")),
+                                                    .child(format!(
+                                                        "Tunnel active on 127.0.0.1:{} → remote :{}",
+                                                        info.local_port, info.remote_port
+                                                    )),
                                             )
                                         }),
                                 )
@@ -132,12 +151,34 @@ pub fn render_port_popover(
                                         .items_center()
                                         .gap(px(6.0))
                                         .when_some(ssh_cmd, |actions, cmd| {
-                                            let key_clone = tunnel_key.clone();
+                                            let key_toggle = tunnel_key.clone();
+                                            let cname = container_name.clone();
+                                            let url_open = local_url.clone();
+                                            let is_active = active_tunnel.is_some();
+
                                             actions
+                                                .when(is_active, |row| {
+                                                    let u = url_open.clone();
+                                                    row.child(
+                                                        PaneButton::new(
+                                                            format!("open-tunnel-{remote_target_port}"),
+                                                            "Open",
+                                                        )
+                                                        .primary()
+                                                        .compact_height()
+                                                        .icon(IconName::ExternalLink)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = podpane_platform::launcher::open_external_url(&u);
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(u.clone()),
+                                                            );
+                                                        }),
+                                                    )
+                                                })
                                                 .child(
                                                     PaneButton::new(
-                                                        format!("toggle-tunnel-{local_port}"),
-                                                        if forwarded_local.is_some() {
+                                                        format!("toggle-tunnel-{remote_target_port}"),
+                                                        if is_active {
                                                             "Stop Tunnel"
                                                         } else {
                                                             "Forward to localhost"
@@ -146,38 +187,46 @@ pub fn render_port_popover(
                                                     .secondary()
                                                     .compact_height()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.state.update(cx, |s, _| {
-                                                            if s.active_ssh_tunnels
-                                                                .remove(&key_clone)
-                                                                .is_none()
-                                                            {
-                                                                s.active_ssh_tunnels
-                                                                    .insert(key_clone.clone(), local_port);
-                                                            }
-                                                        });
-                                                        cx.notify();
+                                                        if is_active {
+                                                            this.trigger_stop_ssh_tunnel(
+                                                                key_toggle.clone(),
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            this.trigger_start_ssh_tunnel(
+                                                                key_toggle.clone(),
+                                                                cname.clone(),
+                                                                remote_target_port,
+                                                                remote_target_port,
+                                                                cx,
+                                                            );
+                                                        }
                                                     })),
                                                 )
                                                 .child(
                                                     PaneButton::new(
-                                                        format!("copy-ssh-l-{local_port}"),
+                                                        format!("copy-ssh-l-{remote_target_port}"),
                                                         "Copy ssh -L",
                                                     )
                                                     .secondary()
                                                     .compact_height()
                                                     .icon(IconName::Copy)
-                                                    .on_click(move |_, _, cx| {
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(cmd.clone()),
                                                         );
-                                                    }),
+                                                        this.state.update(cx, |s, _| {
+                                                            s.status_notice = Some(format!("Copied: {cmd}"));
+                                                        });
+                                                        cx.notify();
+                                                    })),
                                                 )
                                         })
                                         .when(ssh_info.is_none(), |actions| {
                                             let url_for_open = local_url.clone();
                                             actions.child(
                                                 PaneButton::new(
-                                                    format!("open-port-{local_port}"),
+                                                    format!("open-port-{remote_target_port}"),
                                                     "Open localhost",
                                                 )
                                                 .secondary()

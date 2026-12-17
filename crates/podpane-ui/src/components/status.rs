@@ -110,6 +110,9 @@ impl RenderOnce for StatusBadge {
         };
 
         div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
             .px(px(7.0))
             .py(px(2.0))
             .rounded(tokens.radius_kbd)
