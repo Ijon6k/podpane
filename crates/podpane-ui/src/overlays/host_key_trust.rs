@@ -132,7 +132,7 @@ pub fn render_host_key_trust_modal(
                                     .bg(tokens.bg_inset)
                                     .border_1()
                                     .border_color(tokens.line_hairline)
-                                    .font_family("JetBrains Mono")
+                                    .font_family("JetBrainsMono Nerd Font")
                                     .text_size(px(11.0))
                                     .text_color(tokens.text_muted)
                                     .child(format!("Expected: {expected}")),
@@ -145,7 +145,7 @@ pub fn render_host_key_trust_modal(
                                 .bg(tokens.bg_inset)
                                 .border_1()
                                 .border_color(tokens.line_hairline)
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(12.0))
                                 .text_color(icon_color)
                                 .child(format!("Received: {}", prompt.actual_fingerprint)),

@@ -149,7 +149,7 @@ pub fn render_container_inspect(
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .font_family("JetBrains Mono")
+                    .font_family("JetBrainsMono Nerd Font")
                     .text_size(px(12.0))
                     .child(format!("ID: {}", inspect.summary.id.as_str()))
                     .child(format!("Image: {}", inspect.summary.image))
@@ -163,7 +163,7 @@ pub fn render_container_inspect(
                     .gap(px(6.0))
                     .children(inspect.mounts.iter().map(|m| {
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(12.0))
                             .child(format!("{} -> {} ({})", m.source, m.destination, m.mode))
                     }))
@@ -174,7 +174,7 @@ pub fn render_container_inspect(
                     .gap(px(4.0))
                     .children(inspect.env.iter().map(|(k, v)| {
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(12.0))
                             .child(format!("{k}={v}"))
                     }))
@@ -193,7 +193,7 @@ pub fn render_container_inspect(
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(12.0))
                             .child(div().text_color(color).child(badge))
                             .child(

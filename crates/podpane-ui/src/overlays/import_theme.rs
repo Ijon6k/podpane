@@ -193,7 +193,7 @@ pub fn render_import_theme_modal(
                                 .child(
                                     div()
                                         .text_size(px(11.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_muted)
                                         .child("podpane-theme.json"),
                                 ),
@@ -209,7 +209,7 @@ pub fn render_import_theme_modal(
                                 .max_h(px(140.0))
                                 .overflow_hidden()
                                 .text_size(px(11.0))
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_color(tokens.text_secondary)
                                 .child(state.theme_import_draft.clone()),
                         )

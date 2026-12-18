@@ -237,7 +237,7 @@ fn render_host_group(
                                 )
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(11.0))
                                         .text_color(tokens.text_muted)
                                         .truncate()
@@ -246,7 +246,7 @@ fn render_host_group(
                         )
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(11.0))
                                 .text_color(tokens.text_muted)
                                 .child(rtt_label),

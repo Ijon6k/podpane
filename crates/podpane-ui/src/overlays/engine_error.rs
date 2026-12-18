@@ -91,7 +91,7 @@ pub fn render_engine_error_modal(
                                         )
                                         .child(
                                             div()
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_size(px(11.0))
                                                 .text_color(tokens.text_muted)
                                                 .child(format!(
@@ -127,14 +127,14 @@ pub fn render_engine_error_modal(
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(11.0))
                                         .text_color(tokens.text_muted)
                                         .child(format!("Endpoint: {}", diag.endpoint)),
                                 )
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(12.0))
                                         .text_color(tokens.text_secondary)
                                         .child(sanitized_raw),
@@ -160,7 +160,7 @@ pub fn render_engine_error_modal(
                                     )
                                     .child(
                                         div()
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(12.0))
                                             .text_color(tokens.status_amber)
                                             .child(fix_cmd),

@@ -6,7 +6,10 @@ use podpane_core::model::{
     StorageBreakdown,
 };
 use podpane_core::safety::WriteLockMode;
-use podpane_engine::{EngineError, HostKeyPromptInfo, HostSnapshot, SshRuntimeCredentials};
+use podpane_engine::{
+    EngineError, HostKeyPromptInfo, HostSnapshot, SshRuntimeCredentials, TopologyMode,
+    is_mode_supported,
+};
 use podpane_platform::ssh::expand_tilde_path;
 use zeroize::Zeroizing;
 
@@ -45,6 +48,7 @@ impl AppState {
     }
 
     pub fn select_host(&mut self, id: HostId) {
+        let host_changed = self.active_host_id.as_ref() != Some(&id);
         if let Some(host) = self.hosts.iter().find(|h| h.id == id).cloned() {
             self.write_lock = if let Some(engine) = &self.engine {
                 engine.on_host_switch(&host)
@@ -62,8 +66,23 @@ impl AppState {
             self.loading_message = None;
             self.inspected_container = None;
             self.inspected_image = None;
+            self.selected_topology_node = None;
+            if host_changed {
+                self.selected_stack_folder = None;
+                self.selected_stack_file = None;
+                self.open_stack_tabs.clear();
+                self.compose_new_file_open = false;
+                self.compose_busy_message = None;
+                self.stack_folders.clear();
+            }
+            if !is_mode_supported(self.topology_mode, host.runtime) {
+                self.topology_mode = TopologyMode::Overview;
+            }
             if let Some(cached) = self.host_snapshots.get(&id).cloned() {
                 self.apply_snapshot_fields(&cached);
+            } else {
+                self.rebuild_stack_folders_for_active_host(&BTreeMap::new());
+                self.rebuild_topology_cache();
             }
         }
     }
@@ -89,6 +108,11 @@ impl AppState {
             .find(|h| &h.id == host_id)
             .map(|h| h.label.clone());
         self.hosts.retain(|h| &h.id != host_id);
+        self.settings
+            .recent_stacks
+            .retain(|r| &r.host_id != host_id);
+        self.stack_workspace_cache
+            .retain(|(hid, _), _| hid != host_id);
         self.sync_saved_ssh_hosts_to_settings();
         self.host_snapshots.remove(host_id);
         if let Some(engine) = &self.engine {
@@ -226,32 +250,11 @@ impl AppState {
         self.attention_items = alerts;
         self.anomaly_count = self.attention_items.len();
 
-        let default_source = if self.active_host().is_some_and(HostProfile::is_remote_ssh) {
-            StackSourceKind::RemoteSsh
-        } else {
-            StackSourceKind::LocalFolder
-        };
-        for (stack_name, (work_dir, running, _total)) in discovered_dirs {
-            if let Some(existing) = self
-                .stack_folders
-                .iter_mut()
-                .find(|f| f.directory == work_dir || f.name == stack_name)
-            {
-                existing.running = running > 0;
-                if existing.directory.is_empty() {
-                    existing.directory = work_dir;
-                }
-            } else {
-                self.stack_folders.push(StackFolderItem {
-                    name: stack_name,
-                    directory: work_dir,
-                    branch: None,
-                    source_kind: default_source,
-                    files: Vec::new(),
-                    running: running > 0,
-                });
-            }
+        self.rebuild_stack_folders_for_active_host(&discovered_dirs);
+        if !is_mode_supported(self.topology_mode, snapshot.runtime) {
+            self.topology_mode = TopologyMode::Overview;
         }
+        self.rebuild_topology_cache();
 
         let cpu_sample = (self.telemetry.cpu_percent as f32 / 100.0).clamp(0.0, 1.0);
         if self.cpu_history.len() >= 16 {
@@ -280,6 +283,109 @@ impl AppState {
             }
             entry.push((c.cpu_percent as f32 / 100.0).clamp(0.0, 1.0));
         }
+    }
+
+    /// Rebuilds `stack_folders` strictly scoped to `active_host_id`, merging persisted
+    /// recent stacks for that host with Compose directories discovered from its running containers.
+    pub fn rebuild_stack_folders_for_active_host(
+        &mut self,
+        discovered_dirs: &BTreeMap<String, (String, usize, usize)>,
+    ) {
+        let Some(host_id) = self.active_host_id.clone() else {
+            self.stack_folders.clear();
+            return;
+        };
+        let default_source = if self.active_host().is_some_and(HostProfile::is_remote_ssh) {
+            StackSourceKind::RemoteSsh
+        } else {
+            StackSourceKind::LocalFolder
+        };
+
+        let existing_in_view = std::mem::take(&mut self.stack_folders);
+        let mut next: Vec<StackFolderItem> = Vec::new();
+
+        for recent in self
+            .settings
+            .recent_stacks
+            .iter()
+            .filter(|r| r.host_id == host_id)
+        {
+            if next.iter().any(|f| f.directory == recent.directory) {
+                continue;
+            }
+            let cached = self
+                .stack_workspace_cache
+                .get(&(host_id.clone(), recent.directory.clone()))
+                .cloned()
+                .or_else(|| {
+                    existing_in_view
+                        .iter()
+                        .find(|f| f.directory == recent.directory && !f.files.is_empty())
+                        .cloned()
+                });
+            let running = discovered_dirs.iter().any(|(name, (dir, run, _))| {
+                *run > 0 && (dir == &recent.directory || name == &recent.name)
+            });
+            let item = match cached {
+                Some(mut item) => {
+                    item.running = running;
+                    item
+                }
+                None => StackFolderItem {
+                    name: recent.name.clone(),
+                    directory: recent.directory.clone(),
+                    branch: None,
+                    source_kind: if recent.is_git {
+                        StackSourceKind::GitRepo
+                    } else {
+                        default_source
+                    },
+                    files: Vec::new(),
+                    running,
+                },
+            };
+            next.push(item);
+        }
+
+        for (stack_name, (work_dir, running, _total)) in discovered_dirs {
+            if let Some(existing) = next.iter_mut().find(|f| {
+                f.directory == *work_dir || (f.name == *stack_name && f.directory.is_empty())
+            }) {
+                existing.running = *running > 0;
+                if existing.directory.is_empty() {
+                    existing.directory = work_dir.clone();
+                }
+            } else if let Some(mut cached) = self
+                .stack_workspace_cache
+                .get(&(host_id.clone(), work_dir.clone()))
+                .cloned()
+            {
+                cached.running = *running > 0;
+                next.push(cached);
+            } else {
+                next.push(StackFolderItem {
+                    name: stack_name.clone(),
+                    directory: work_dir.clone(),
+                    branch: None,
+                    source_kind: default_source,
+                    files: Vec::new(),
+                    running: *running > 0,
+                });
+            }
+        }
+
+        if self.engine.is_none() {
+            for item in existing_in_view {
+                if !next
+                    .iter()
+                    .any(|f| f.directory == item.directory || f.name == item.name)
+                {
+                    next.push(item);
+                }
+            }
+        }
+
+        self.stack_folders = next;
     }
 
     pub fn refresh_active_host(&mut self) {

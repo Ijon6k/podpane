@@ -214,7 +214,7 @@ fn render_volume_row(vol: &VolumeSummary, cx: &mut Context<crate::shell::AppRoot
         .child(
             div()
                 .w(px(74.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .child(vol.driver.clone()),
@@ -223,7 +223,7 @@ fn render_volume_row(vol: &VolumeSummary, cx: &mut Context<crate::shell::AppRoot
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_muted)
                 .truncate()
@@ -232,7 +232,7 @@ fn render_volume_row(vol: &VolumeSummary, cx: &mut Context<crate::shell::AppRoot
         .child(
             div()
                 .w(px(80.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .child(
@@ -374,14 +374,14 @@ fn render_volume_browser(
                                     ))
                                     .child(
                                         div()
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(12.0))
                                             .child(node.name.clone()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .font_family("JetBrains Mono")
+                                    .font_family("JetBrainsMono Nerd Font")
                                     .text_size(px(11.0))
                                     .text_color(tokens.text_muted)
                                     .child(format_bytes_compact(node.size_bytes)),
@@ -395,7 +395,7 @@ fn render_volume_browser(
                                 .p(px(10.0))
                                 .rounded(tokens.radius_control)
                                 .bg(tokens.bg_inset)
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(12.0))
                                 .text_color(tokens.text_secondary)
                                 .child(text.clone())

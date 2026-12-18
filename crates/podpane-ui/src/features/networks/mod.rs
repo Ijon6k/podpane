@@ -177,7 +177,7 @@ fn render_network_row(net: &NetworkSummary, cx: &mut Context<crate::shell::AppRo
         .child(
             div()
                 .w(px(90.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .child(driver_label(&net.driver)),
@@ -185,7 +185,7 @@ fn render_network_row(net: &NetworkSummary, cx: &mut Context<crate::shell::AppRo
         .child(
             div()
                 .w(px(140.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .child(subnet),
@@ -193,7 +193,7 @@ fn render_network_row(net: &NetworkSummary, cx: &mut Context<crate::shell::AppRo
         .child(
             div()
                 .w(px(120.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_muted)
                 .child(gateway),
@@ -208,7 +208,7 @@ fn render_network_row(net: &NetworkSummary, cx: &mut Context<crate::shell::AppRo
         .child(
             div()
                 .w(px(80.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(12.0))
                 .text_color(tokens.text_secondary)
                 .child(net.attached.len().to_string()),
@@ -270,7 +270,7 @@ fn render_network_detail(
         .child(
             SectionCard::new("Metadata & IPAM").child(
                 div()
-                    .font_family("JetBrains Mono")
+                    .font_family("JetBrainsMono Nerd Font")
                     .text_size(px(12.0))
                     .child(format!(
                         "ID: {} · Driver: {} · Internal: {} · IPv6: {}",
@@ -300,7 +300,7 @@ fn render_network_detail(
                             .child(div().text_size(px(13.0)).child(ep.container_name.clone()))
                             .child(
                                 div()
-                                    .font_family("JetBrains Mono")
+                                    .font_family("JetBrainsMono Nerd Font")
                                     .text_size(px(11.0))
                                     .text_color(tokens.text_muted)
                                     .child(format!(

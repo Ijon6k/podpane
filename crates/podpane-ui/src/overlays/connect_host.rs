@@ -118,7 +118,7 @@ pub fn render_connect_host(
                                             ))
                                             .child(
                                                 div()
-                                                    .font_family("JetBrains Mono")
+                                                    .font_family("JetBrainsMono Nerd Font")
                                                     .text_size(px(11.0))
                                                     .text_color(tokens.text_primary)
                                                     .child(state.ssh_config_path_label.clone()),
@@ -224,7 +224,7 @@ pub fn render_connect_host(
                                         div()
                                             .pb(px(7.0))
                                             .text_size(px(13.0))
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_color(tokens.text_muted)
                                             .child("@"),
                                     )
@@ -236,7 +236,7 @@ pub fn render_connect_host(
                                         div()
                                             .pb(px(7.0))
                                             .text_size(px(13.0))
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_color(tokens.text_muted)
                                             .child(":"),
                                     )

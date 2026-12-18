@@ -248,7 +248,7 @@ pub fn render_new_compose_stack_modal(
                                 .gap(px(3.0))
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(11.0))
                                         .text_color(tokens.accent_fg)
                                         .child(full_preview),

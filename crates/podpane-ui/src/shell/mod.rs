@@ -340,9 +340,13 @@ impl Render for AppRoot {
             cx.notify();
         });
         let on_close_overlay = cx.listener(|this, _: &CloseOverlay, window, cx| {
-            let (current, menu_open) = {
+            let (current, menu_open, has_topo_selection) = {
                 let s = this.state.read(cx);
-                (s.active_overlay, s.container_menu_open.is_some())
+                (
+                    s.active_overlay,
+                    s.container_menu_open.is_some(),
+                    s.active_route == AppRoute::Topology && s.selected_topology_node.is_some(),
+                )
             };
             if current != ActiveOverlay::None || menu_open {
                 this.state.update(cx, |s, _| {
@@ -354,6 +358,11 @@ impl Render for AppRoot {
                     this.clear_ssh_secret_inputs(window, cx);
                 }
                 this.focus_handle.focus(window, cx);
+                cx.notify();
+            } else if has_topo_selection {
+                this.state.update(cx, |s, _| {
+                    s.selected_topology_node = None;
+                });
                 cx.notify();
             }
         });
@@ -592,7 +601,17 @@ impl Render for AppRoot {
                                     )
                                         },
                                     )
-                                    .child(
+                                    .child(if is_topology {
+                                        div()
+                                            .id("main-viewport")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .child(body_content)
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .id("main-viewport")
                                             .flex_1()
@@ -603,14 +622,14 @@ impl Render for AppRoot {
                                                 div()
                                                     .w_full()
                                                     .min_h_full()
-                                                    .when(!is_topology, |c| {
-                                                        c.px(px(20.0)).py(px(16.0))
-                                                    })
+                                                    .px(px(20.0))
+                                                    .py(px(16.0))
                                                     .flex()
                                                     .flex_col()
                                                     .child(body_content),
-                                            ),
-                                    )
+                                            )
+                                            .into_any_element()
+                                    })
                                     .child(drawer),
                             ),
                     ),

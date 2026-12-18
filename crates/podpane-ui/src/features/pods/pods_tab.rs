@@ -122,7 +122,7 @@ fn render_pod_card(
                         .when(!pod.ports.is_empty(), |row| {
                             row.child(
                                 div()
-                                    .font_family("JetBrains Mono")
+                                    .font_family("JetBrainsMono Nerd Font")
                                     .text_size(px(11.0))
                                     .text_color(tokens.text_muted)
                                     .child(pod.ports.join(", ")),
@@ -229,7 +229,7 @@ fn render_pod_card(
                                 .child(
                                     div()
                                         .w(px(160.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(12.0))
                                         .child(infra_id.clone()),
                                 )
@@ -241,7 +241,7 @@ fn render_pod_card(
                                 .child(
                                     div()
                                         .flex_1()
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(11.0))
                                         .text_color(tokens.text_muted)
                                         .child("localhost/podman-pause"),
@@ -249,7 +249,7 @@ fn render_pod_card(
                                 .child(
                                     div()
                                         .w(px(120.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(11.0))
                                         .text_color(tokens.text_secondary)
                                         .child("shared netns"),

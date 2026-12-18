@@ -11,6 +11,7 @@ pub mod podman;
 pub mod pty;
 pub mod ssh;
 pub mod terminal;
+pub mod topology;
 pub mod transport;
 pub mod updater;
 
@@ -20,9 +21,8 @@ pub use client::{
 };
 pub use deploy::{
     ComposeAction, FileEditability, MAX_EDITABLE_FILE_BYTES, MAX_ZIP_BYTES, MAX_ZIP_FILES,
-    PruneFilterOptions, StaticRuntime, StaticSiteSpec, TopologyColumn, TopologyEdge, TopologyGraph,
-    TopologyMode, TopologyNode, TopologyNodeKind, build_compose_command, build_git_clone_command,
-    build_git_pull_rebuild_command, build_topology_graph, calculate_dry_run_prune,
+    PruneFilterOptions, StaticRuntime, StaticSiteSpec, build_compose_command,
+    build_git_clone_command, build_git_pull_rebuild_command, calculate_dry_run_prune,
     check_stack_file_editable, generate_static_dockerfile, validate_git_branch, validate_git_url,
     validate_zip_entry_path,
 };
@@ -36,8 +36,9 @@ pub use host_fs::{
     classify_stack_file, collect_importable_local_stack_files, cpu_percent_from_ticks,
     create_local_stack_directory, is_allowed_stack_text_file, load_local_stack_workspace,
     parse_browse_dir_output, parse_linux_host_metrics_output, parse_load_workspace_output,
-    parse_proc_stat_cpu_line, posix_join, posix_parent_path, validate_host_dir_path,
-    validate_stack_file_name, write_local_stack_file,
+    parse_proc_stat_cpu_line, posix_join, posix_parent_path, sort_workspace_files,
+    validate_host_dir_path, validate_remote_entry_name, validate_stack_file_name,
+    write_local_stack_file,
 };
 pub use http_engine::{
     HttpEngineClient, demux_docker_logs, extract_engine_error_message, parse_event_line,
@@ -58,6 +59,10 @@ pub use pty::{
 pub use ssh::{ActiveTunnelInfo, PortForwardSpec, SshRuntimeCredentials};
 pub use terminal::{
     TerminalColor, TerminalLaunchSpec, TerminalRegistry, TerminalScreenSnapshot, TerminalSpan,
+};
+pub use topology::{
+    TopologyColumn, TopologyEdge, TopologyGraph, TopologyLaneHeader, TopologyMode, TopologyNode,
+    TopologyNodeKind, available_topology_modes, build_topology_graph, is_mode_supported,
 };
 pub use updater::{
     GITHUB_RELEASES_LATEST_URL, UpdateCheckOutcome, compare_release_version, fetch_latest_release,

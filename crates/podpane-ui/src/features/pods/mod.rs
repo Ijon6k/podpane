@@ -125,7 +125,7 @@ pub fn render_pods(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) ->
                     .bg(tokens.bg_inset)
                     .border_1()
                     .border_color(tokens.line_hairline)
-                    .font_family("JetBrains Mono")
+                    .font_family("JetBrainsMono Nerd Font")
                     .text_size(px(11.0))
                     .text_color(tokens.text_secondary)
                     .child(yaml.clone()),

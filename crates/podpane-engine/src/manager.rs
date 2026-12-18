@@ -35,6 +35,10 @@ use crate::podman::{CreatePodSpec, PodAction, PodmanEngine};
 use crate::pty::SessionMultiplexer;
 use crate::ssh::known_hosts::{default_known_hosts_path, trust_and_save_host_key};
 use crate::ssh::session::{SshConnectConfig, SshJumpTarget, SshRuntimeCredentials, SshSession};
+use crate::ssh::sftp::{
+    browse_sftp_directory, create_sftp_stack_directory, load_sftp_stack_workspace, mkdir_sftp,
+    write_sftp_stack_file,
+};
 use crate::ssh::tunnel::{ActiveTunnelInfo, PortForwardSpec, TunnelRegistry};
 use crate::terminal::{TerminalLaunchSpec, TerminalRegistry, TerminalScreenSnapshot};
 use crate::transport::{
@@ -930,16 +934,9 @@ impl EngineManager {
                 Ok(output_to_exec_result(out))
             }
             HostTransport::RemoteSsh { .. } => {
-                let session = {
-                    let guard = self.ssh_sessions.lock().await;
-                    guard.get(&profile.id).cloned()
-                }
-                .ok_or_else(|| {
-                    EngineError::Ssh(
-                        "SSH session is not connected yet; connect host first".to_string(),
-                    )
-                })?;
-                session.exec_command(script).await
+                let session = self.get_or_connect_ssh(profile).await?;
+                let wrapped = format!("sh -c {}", shell_escape(script));
+                session.exec_command(&wrapped).await
             }
             #[cfg(unix)]
             HostTransport::LocalUnixSocket { .. } => {
@@ -981,8 +978,25 @@ impl EngineManager {
         ) {
             return browse_local_directory(dir_path);
         }
-        let script = build_browse_dir_script(dir_path)?;
         let timeout_secs = self.op_timeout_secs.max(10);
+        if profile.is_remote_ssh() {
+            let sftp_res = self.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+                    let session = self.get_or_connect_ssh(profile).await?;
+                    browse_sftp_directory(&session, dir_path).await
+                })
+                .await
+                .map_err(|_| EngineError::Transport("Directory browse timed out".to_string()))?
+            });
+            match sftp_res {
+                Ok(listing) => return Ok(listing),
+                Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    tracing::warn!(host = %profile.label, error = %err, "SFTP browse unavailable; falling back to sh -c");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let script = build_browse_dir_script(dir_path)?;
         let out = self.runtime.block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
@@ -1013,8 +1027,27 @@ impl EngineManager {
         ) {
             return load_local_stack_workspace(dir_path);
         }
-        let script = build_load_workspace_script(dir_path)?;
         let timeout_secs = self.op_timeout_secs.max(12);
+        if profile.is_remote_ssh() {
+            let sftp_res = self.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+                    let session = self.get_or_connect_ssh(profile).await?;
+                    load_sftp_stack_workspace(&session, dir_path).await
+                })
+                .await
+                .map_err(|_| {
+                    EngineError::Transport("Loading stack workspace timed out".to_string())
+                })?
+            });
+            match sftp_res {
+                Ok(ws) => return Ok(ws),
+                Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    tracing::warn!(host = %profile.label, error = %err, "SFTP workspace load unavailable; falling back to sh -c");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let script = build_load_workspace_script(dir_path)?;
         let out = self.runtime.block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
@@ -1048,8 +1081,31 @@ impl EngineManager {
         ) {
             return write_local_stack_file(guard, &profile.label, dir_path, file_name, content);
         }
-        let script = build_write_file_script(guard, &profile.label, dir_path, file_name, content)?;
         let timeout_secs = self.op_timeout_secs.max(10);
+        if profile.is_remote_ssh() {
+            guard
+                .authorize(&profile.label, EngineOperation::SaveRemoteFile)
+                .map_err(|_| EngineError::WriteLocked {
+                    host_alias: profile.label.clone(),
+                    operation: EngineOperation::SaveRemoteFile.label(),
+                })?;
+            let sftp_res = self.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+                    let session = self.get_or_connect_ssh(profile).await?;
+                    write_sftp_stack_file(&session, dir_path, file_name, content).await
+                })
+                .await
+                .map_err(|_| EngineError::Transport("Saving stack file timed out".to_string()))?
+            });
+            match sftp_res {
+                Ok(()) => return Ok(()),
+                Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    tracing::warn!(host = %profile.label, error = %err, "SFTP write unavailable; falling back to sh -c");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let script = build_write_file_script(guard, &profile.label, dir_path, file_name, content)?;
         let out = self.runtime.block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
@@ -1080,8 +1136,33 @@ impl EngineManager {
         ) {
             return create_local_stack_directory(guard, &profile.label, dir_path, files);
         }
-        let script = build_create_stack_script(guard, &profile.label, dir_path, files)?;
         let timeout_secs = self.op_timeout_secs.max(12);
+        if profile.is_remote_ssh() {
+            guard
+                .authorize(&profile.label, EngineOperation::SaveRemoteFile)
+                .map_err(|_| EngineError::WriteLocked {
+                    host_alias: profile.label.clone(),
+                    operation: EngineOperation::SaveRemoteFile.label(),
+                })?;
+            let sftp_res = self.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+                    let session = self.get_or_connect_ssh(profile).await?;
+                    create_sftp_stack_directory(&session, dir_path, files).await
+                })
+                .await
+                .map_err(|_| {
+                    EngineError::Transport("Creating stack folder timed out".to_string())
+                })?
+            });
+            match sftp_res {
+                Ok(ws) => return Ok(ws),
+                Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    tracing::warn!(host = %profile.label, error = %err, "SFTP create stack unavailable; falling back to sh -c");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let script = build_create_stack_script(guard, &profile.label, dir_path, files)?;
         let out = self.runtime.block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
@@ -1135,6 +1216,24 @@ impl EngineManager {
             })?;
             return Ok(target.display().to_string());
         }
+        let timeout_secs = self.op_timeout_secs.max(10);
+        if profile.is_remote_ssh() {
+            let sftp_res = self.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+                    let session = self.get_or_connect_ssh(profile).await?;
+                    mkdir_sftp(&session, parent_dir, clean_folder).await
+                })
+                .await
+                .map_err(|_| EngineError::Transport("Creating directory timed out".to_string()))?
+            });
+            match sftp_res {
+                Ok(created) => return Ok(created),
+                Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    tracing::warn!(host = %profile.label, error = %err, "SFTP mkdir unavailable; falling back to sh -c");
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let full = posix_join(&validate_host_dir_path(parent_dir)?, clean_folder);
         let target_expr = if let Some(rest) = full.strip_prefix("~/") {
             format!("\"$HOME\"/{}", shell_escape(rest))
@@ -1142,7 +1241,6 @@ impl EngineManager {
             shell_escape(&full)
         };
         let script = format!("set -e\nmkdir -p -- {target_expr}\ncd -- {target_expr}\npwd\n");
-        let timeout_secs = self.op_timeout_secs.max(10);
         let out = self.runtime.block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
@@ -2462,4 +2560,9 @@ pub fn recompute_image_in_use(images: &mut [ImageSummary], containers: &[Contain
             img.in_use = true;
         }
     }
+}
+
+fn is_sftp_subsystem_unavailable(err: &EngineError) -> bool {
+    let msg = err.to_string();
+    msg.contains("sftp subsystem") || msg.contains("SFTP handshake failed")
 }

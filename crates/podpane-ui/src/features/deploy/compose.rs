@@ -185,19 +185,24 @@ fn render_compose_entry_hub(
                         )
                         .into_any_element()
                 } else {
+                    let has_engine = state.engine.is_some();
+                    let host_connected = state
+                        .active_host()
+                        .is_some_and(|h| matches!(h.status, podpane_core::model::HostStatus::Connected { .. }));
                     div()
                         .flex()
                         .flex_col()
                         .children(state.stack_folders.iter().enumerate().map(|(idx, folder)| {
                             let name_click = folder.name.clone();
                             let dir_click = folder.directory.clone();
-                            let needs_host_load =
-                                folder.files.is_empty() && !folder.directory.is_empty();
+                            let has_files = !folder.files.is_empty();
+                            let should_refresh_host = !folder.directory.is_empty()
+                                && (!has_files || (has_engine && host_connected));
                             let name_btn = name_click.clone();
                             let dir_btn = dir_click.clone();
 
                             let file_summary = if folder.files.is_empty() {
-                                "compose.yml · click to load host files".to_string()
+                                "Click to load files from host".to_string()
                             } else {
                                 let names: Vec<&str> = folder
                                     .files
@@ -242,14 +247,15 @@ fn render_compose_entry_hub(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(tokens.bg_hover))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if needs_host_load {
-                                        this.trigger_open_host_stack(dir_click.clone(), window, cx);
-                                    } else {
+                                    if has_files {
                                         this.state.update(cx, |s, _| {
                                             s.select_stack_folder_in_ui(&name_click);
                                         });
                                         this.sync_stack_editor_from_state(window, cx);
                                         cx.notify();
+                                    }
+                                    if should_refresh_host {
+                                        this.trigger_open_host_stack(dir_click.clone(), window, cx);
                                     }
                                 }))
                                 .child(
@@ -280,7 +286,7 @@ fn render_compose_entry_hub(
                                         )
                                         .child(
                                             div()
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_size(px(11.0))
                                                 .text_color(tokens.text_muted)
                                                 .truncate()
@@ -318,18 +324,19 @@ fn render_compose_entry_hub(
                                     .icon(IconName::FileCode)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        if needs_host_load {
-                                            this.trigger_open_host_stack(
-                                                dir_btn.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        } else {
+                                        if has_files {
                                             this.state.update(cx, |s, _| {
                                                 s.select_stack_folder_in_ui(&name_btn);
                                             });
                                             this.sync_stack_editor_from_state(window, cx);
                                             cx.notify();
+                                        }
+                                        if should_refresh_host {
+                                            this.trigger_open_host_stack(
+                                                dir_btn.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     })),
                                 )
@@ -531,7 +538,7 @@ fn render_compose_workspace(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_size(px(11.0))
                                         .text_color(tokens.text_primary)
                                         .truncate()
@@ -705,7 +712,7 @@ fn render_compose_workspace(
                                         .gap(px(6.0))
                                         .child(
                                             div()
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_size(px(11.0))
                                                 .text_color(tokens.text_muted)
                                                 .child(connector),
@@ -727,12 +734,44 @@ fn render_compose_workspace(
                                         )
                                         .child(
                                             div()
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_size(px(10.0))
                                                 .text_color(tokens.text_muted)
                                                 .child(right_meta),
                                         )
-                                })),
+                                }))
+                                .when(folder.files.is_empty(), |col| {
+                                    let dir_retry = folder.directory.clone();
+                                    col.child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(14.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(tokens.text_muted)
+                                                    .child("No readable files loaded in this stack folder."),
+                                            )
+                                            .when(!dir_retry.is_empty(), |box_el| {
+                                                box_el.child(
+                                                    PaneButton::new("compose-empty-reload-btn", "Reload from Host")
+                                                        .secondary()
+                                                        .compact_height()
+                                                        .icon(IconName::RefreshCw)
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.trigger_open_host_stack(
+                                                                dir_retry.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -1055,7 +1094,7 @@ fn render_compose_workspace(
                             Some(_) => div()
                                 .bg(tokens.bg_inset)
                                 .p(px(8.0))
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .child(Textarea::new(stack_editor).w_full().h(px(404.0)))
                                 .into_any_element(),
                         })

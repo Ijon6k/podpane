@@ -134,7 +134,7 @@ impl RenderOnce for MetricCard {
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(20.0))
                             .line_height(px(26.0))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)

@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::model::HostId;
 use crate::theme::PodpaneTheme;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -152,6 +153,15 @@ pub struct UpdateSettings {
     pub last_checked_label: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentStackEntry {
+    pub host_id: HostId,
+    pub name: String,
+    pub directory: String,
+    #[serde(default)]
+    pub is_git: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -163,6 +173,7 @@ pub struct AppSettings {
     pub system: SystemSettings,
     pub updates: UpdateSettings,
     pub saved_hosts: Vec<crate::model::HostProfile>,
+    pub recent_stacks: Vec<RecentStackEntry>,
 }
 
 impl Default for AppSettings {
@@ -176,6 +187,7 @@ impl Default for AppSettings {
             system: SystemSettings::default(),
             updates: UpdateSettings::default(),
             saved_hosts: Vec::new(),
+            recent_stacks: Vec::new(),
         }
     }
 }

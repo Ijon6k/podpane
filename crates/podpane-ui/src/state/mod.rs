@@ -27,7 +27,7 @@ use podpane_core::theme::PodpaneTheme;
 use podpane_engine::{
     EngineError, EngineManager, HostDirectoryListing, HostKeyPromptInfo, HostSnapshot,
     PruneFilterOptions, SessionMultiplexer, StaticRuntime, StaticSiteSpec, TerminalScreenSnapshot,
-    TopologyMode, UpdateCheckOutcome, generate_static_dockerfile,
+    TopologyGraph, TopologyMode, UpdateCheckOutcome, generate_static_dockerfile,
 };
 use podpane_platform::AppPaths;
 use podpane_platform::discovery::discover_local_hosts;
@@ -143,6 +143,7 @@ pub struct AppState {
     pub new_quadlet_scope: SystemdScope,
     pub exported_kube_yaml: Option<String>,
     pub stack_folders: Vec<StackFolderItem>,
+    pub stack_workspace_cache: HashMap<(HostId, String), StackFolderItem>,
     pub selected_stack_folder: Option<String>,
     pub selected_stack_file: Option<String>,
     pub open_stack_tabs: Vec<String>,
@@ -190,6 +191,7 @@ pub struct AppState {
     pub engine_events: Vec<EngineEvent>,
     pub event_type_filter: String,
     pub topology_mode: TopologyMode,
+    pub cached_topology: Option<TopologyGraph>,
     pub topology_zoom: f32,
     pub topology_pan_x: f32,
     pub topology_pan_y: f32,
@@ -342,6 +344,7 @@ impl AppState {
             new_quadlet_scope: SystemdScope::UserRootless,
             exported_kube_yaml: None,
             stack_folders: Vec::new(),
+            stack_workspace_cache: HashMap::new(),
             selected_stack_folder: None,
             selected_stack_file: None,
             open_stack_tabs: Vec::new(),
@@ -388,7 +391,8 @@ impl AppState {
             process_filter: String::new(),
             engine_events: Vec::new(),
             event_type_filter: "all".to_string(),
-            topology_mode: TopologyMode::Compose,
+            topology_mode: TopologyMode::Overview,
+            cached_topology: None,
             topology_zoom: 1.0,
             topology_pan_x: 0.0,
             topology_pan_y: 0.0,
@@ -475,6 +479,7 @@ impl AppState {
         self.settings_path = Some(settings_path);
         self.app_paths = Some(paths.clone());
         self.merge_saved_ssh_hosts_from_settings();
+        self.rebuild_stack_folders_for_active_host(&BTreeMap::new());
 
         if let Some((file_name, file_path, report)) = paths.read_unread_crash() {
             self.set_pending_crash(file_name, file_path, report);
@@ -1092,5 +1097,6 @@ impl AppState {
         self.container_count = self.containers.len();
         self.pod_count = self.pods.len();
         self.anomaly_count = 1;
+        self.rebuild_topology_cache();
     }
 }

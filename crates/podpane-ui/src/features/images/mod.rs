@@ -249,7 +249,7 @@ fn render_image_row(img: &ImageSummary, cx: &mut Context<crate::shell::AppRoot>)
         .child(
             div()
                 .w(px(110.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .truncate()
@@ -258,7 +258,7 @@ fn render_image_row(img: &ImageSummary, cx: &mut Context<crate::shell::AppRoot>)
         .child(
             div()
                 .w(px(110.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_muted)
                 .child(short_id),
@@ -266,7 +266,7 @@ fn render_image_row(img: &ImageSummary, cx: &mut Context<crate::shell::AppRoot>)
         .child(
             div()
                 .w(px(80.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .child(format_bytes_compact(img.size_bytes)),
@@ -388,7 +388,7 @@ fn render_image_inspect(
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .font_family("JetBrains Mono")
+                    .font_family("JetBrainsMono Nerd Font")
                     .text_size(px(12.0))
                     .child(format!("ID: {}", inspect.summary.id.0))
                     .child(format!(
@@ -425,7 +425,7 @@ fn render_image_inspect(
                                 div()
                                     .flex()
                                     .justify_between()
-                                    .font_family("JetBrains Mono")
+                                    .font_family("JetBrainsMono Nerd Font")
                                     .text_size(px(11.0))
                                     .child(
                                         div()

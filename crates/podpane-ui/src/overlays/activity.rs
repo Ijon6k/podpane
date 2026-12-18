@@ -176,7 +176,7 @@ pub fn render_activity_popover(
                                                     .flex_shrink_0()
                                                     .child(
                                                         div()
-                                                            .font_family("JetBrains Mono")
+                                                            .font_family("JetBrainsMono Nerd Font")
                                                             .text_size(px(10.0))
                                                             .text_color(tokens.text_muted)
                                                             .child(item.timestamp.clone()),
@@ -199,7 +199,7 @@ pub fn render_activity_popover(
                                     .when(!item.detail.is_empty(), |card| {
                                         card.child(
                                             div()
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_size(px(11.0))
                                                 .text_color(tokens.text_secondary)
                                                 .child(item.detail.clone()),

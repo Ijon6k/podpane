@@ -64,7 +64,7 @@ pub fn render_from_cli(state: &AppState, cx: &mut Context<crate::shell::AppRoot>
                         .border_1()
                         .border_color(tokens.line_hairline)
                         .text_size(px(12.0))
-                        .font_family("JetBrains Mono")
+                        .font_family("JetBrainsMono Nerd Font")
                         .text_color(tokens.text_primary)
                         .child(state.cli_import_input.clone()),
                 )
@@ -91,7 +91,7 @@ pub fn render_from_cli(state: &AppState, cx: &mut Context<crate::shell::AppRoot>
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_color(tokens.text_secondary)
                                 .child(if state.cli_import_compose_preview.is_empty() {
                                     "Click 'Convert to Compose' to generate YAML".to_string()

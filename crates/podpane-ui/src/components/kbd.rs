@@ -29,7 +29,7 @@ impl RenderOnce for KeyCap {
             .flex()
             .items_center()
             .justify_center()
-            .font_family("JetBrains Mono")
+            .font_family("JetBrainsMono Nerd Font")
             .text_size(px(11.0))
             .line_height(px(16.0))
             .text_color(tokens.text_muted)

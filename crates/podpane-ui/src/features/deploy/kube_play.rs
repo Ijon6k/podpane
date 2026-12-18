@@ -101,7 +101,7 @@ pub fn render_kube_play(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                             .bg(tokens.bg_inset)
                             .border_1()
                             .border_color(tokens.line_hairline)
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(12.0))
                             .text_color(tokens.text_secondary)
                             .child(state.kube_yaml_text.clone()),
@@ -134,7 +134,7 @@ pub fn render_kube_play(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                 .py(px(6.0))
                                 .rounded(tokens.radius_control)
                                 .bg(tokens.bg_inset)
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(11.0))
                                 .child(format!("{name} -> {image}"))
                         }),
@@ -142,7 +142,7 @@ pub fn render_kube_play(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                     .when(!preview.ports.is_empty(), |card| {
                         card.child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(11.0))
                                 .text_color(tokens.text_muted)
                                 .child(format!("Ports: {:?}", preview.ports)),

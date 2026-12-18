@@ -72,7 +72,7 @@ pub fn render_licenses_modal(
                         .py(px(14.0))
                         .bg(tokens.bg_inset)
                         .text_size(px(11.0))
-                        .font_family("JetBrains Mono")
+                        .font_family("JetBrainsMono Nerd Font")
                         .text_color(tokens.text_secondary)
                         .child(THIRD_PARTY_LICENSES),
                 )

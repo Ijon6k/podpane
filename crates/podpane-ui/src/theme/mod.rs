@@ -67,7 +67,7 @@ pub fn apply_theme(theme: PodpaneTheme, window: Option<&mut Window>, cx: &mut Ap
     ComponentTheme::change(mode, window, cx);
     ComponentTheme::update(cx, |component| {
         component.font_family = SharedString::from("Plus Jakarta Sans");
-        component.mono_font_family = SharedString::from("JetBrains Mono");
+        component.mono_font_family = SharedString::from("JetBrainsMono Nerd Font");
         component.font_size = px(13.0);
         component.mono_font_size = px(12.0);
         component.radius = tokens.radius_control;

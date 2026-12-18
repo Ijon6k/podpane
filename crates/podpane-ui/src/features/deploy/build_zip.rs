@@ -112,7 +112,7 @@ pub fn render_build_zip(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_color(tokens.text_secondary)
                                 .child(state.zip_dockerfile_preview.clone()),
                         ),

@@ -113,7 +113,7 @@ fn render_container_card(
                     div()
                         .w_full()
                         .min_w_0()
-                        .font_family("JetBrains Mono")
+                        .font_family("JetBrainsMono Nerd Font")
                         .text_size(px(11.0))
                         .text_color(tokens.text_secondary)
                         .truncate()
@@ -128,7 +128,7 @@ fn render_container_card(
                         .gap(px(8.0))
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(11.0))
                                 .text_color(tokens.text_muted)
                                 .truncate()

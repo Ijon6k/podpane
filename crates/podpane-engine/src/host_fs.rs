@@ -227,23 +227,31 @@ pub fn validate_host_dir_path(path: &str) -> Result<String, EngineError> {
 
 pub fn validate_stack_file_name(file_name: &str) -> Result<String, EngineError> {
     let trimmed = file_name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.chars().any(|c| c.is_control())
-    {
-        return Err(EngineError::InvalidInput(format!(
-            "invalid stack file name: {file_name}"
-        )));
-    }
+    validate_remote_entry_name(trimmed)
+        .map_err(|_| EngineError::InvalidInput(format!("invalid stack file name: {file_name}")))?;
     if !is_allowed_stack_text_file(trimmed) {
         return Err(EngineError::InvalidInput(format!(
             "file '{trimmed}' is blocked by guardrail (only small text/config files like .yml, .env, .md, .txt, .conf are permitted)"
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates that a remote or host directory entry name is a single safe path component.
+pub fn validate_remote_entry_name(name: &str) -> Result<(), EngineError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '\r' | '\n' | '\0') || c.is_control())
+    {
+        return Err(EngineError::InvalidInput(format!(
+            "unsafe directory entry name: {name}"
+        )));
+    }
+    Ok(())
 }
 
 pub fn posix_parent_path(path: &str) -> Option<String> {
@@ -303,7 +311,7 @@ pub fn build_browse_dir_script(dir_path: Option<&str>) -> Result<String, EngineE
                has_c=1\n\
              fi\n\
              printf 'D\\t%s\\t%s\\n' \"$entry\" \"$has_c\"\n\
-           elif [ -f \"$entry\" ] && [ ! -p \"$entry\" ]; then\n\
+           elif [ -f \"$entry\" ] && [ ! -d \"$entry\" ] && [ ! -p \"$entry\" ]; then\n\
              sz=$(wc -c < \"$entry\" 2>/dev/null | tr -d ' ') || sz=0\n\
              printf 'F\\t%s\\t%s\\n' \"$entry\" \"${{sz:-0}}\"\n\
            fi\n\
@@ -361,26 +369,7 @@ pub fn parse_browse_dir_output(raw: &str) -> Result<HostDirectoryListing, Engine
         ));
     }
 
-    directories.sort_by(|a, b| {
-        b.has_compose
-            .cmp(&a.has_compose)
-            .then_with(|| a.name.starts_with('.').cmp(&b.name.starts_with('.')))
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-    });
-    files.sort_by(|a, b| {
-        b.guardrail
-            .is_allowed()
-            .cmp(&a.guardrail.is_allowed())
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-    });
+    sort_dir_entries_and_files(&mut directories, &mut files);
 
     let parent_path = posix_parent_path(&current_path);
     Ok(HostDirectoryListing {
@@ -407,7 +396,7 @@ pub fn build_load_workspace_script(dir_path: &str) -> Result<String, EngineError
          fi\n\
          count=0\n\
          for entry in * .[!.]* ..?*; do\n\
-           [ -f \"$entry\" ] && [ ! -L \"$entry\" ] && [ ! -p \"$entry\" ] || continue\n\
+           [ -e \"$entry\" ] && [ -f \"$entry\" ] && [ ! -d \"$entry\" ] && [ ! -p \"$entry\" ] || continue\n\
            count=$((count + 1))\n\
            [ \"$count\" -le {MAX_DIR_ENTRIES} ] || break\n\
            sz=$(wc -c < \"$entry\" 2>/dev/null | tr -d ' ') || sz=0\n\
@@ -529,7 +518,30 @@ pub fn parse_load_workspace_output(raw: &str) -> Result<HostStackWorkspace, Engi
     })
 }
 
-fn sort_workspace_files(files: &mut [HostWorkspaceFile]) {
+pub fn sort_dir_entries_and_files(directories: &mut [HostDirEntry], files: &mut [HostFileMeta]) {
+    directories.sort_by(|a, b| {
+        b.has_compose
+            .cmp(&a.has_compose)
+            .then_with(|| a.name.starts_with('.').cmp(&b.name.starts_with('.')))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+    });
+    files.sort_by(|a, b| {
+        b.guardrail
+            .is_allowed()
+            .cmp(&a.guardrail.is_allowed())
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+    });
+}
+
+pub fn sort_workspace_files(files: &mut [HostWorkspaceFile]) {
     let priority = |name: &str| -> u8 {
         let lower = name.to_ascii_lowercase();
         if matches!(
@@ -650,7 +662,7 @@ pub fn browse_local_directory(dir_path: Option<&str>) -> Result<HostDirectoryLis
             continue;
         };
         let path = entry.path();
-        if file_type.is_dir() && name != ".git" {
+        if file_type.is_dir() && !file_type.is_symlink() && name != ".git" {
             let has_compose = [
                 "compose.yml",
                 "compose.yaml",
@@ -664,8 +676,8 @@ pub fn browse_local_directory(dir_path: Option<&str>) -> Result<HostDirectoryLis
                 path: path.display().to_string(),
                 has_compose,
             });
-        } else if file_type.is_file() {
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        } else if file_type.is_file() || (file_type.is_symlink() && path.is_file()) {
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let guardrail = classify_stack_file(&name, size_bytes, None);
             files.push(HostFileMeta {
                 name,
@@ -675,23 +687,7 @@ pub fn browse_local_directory(dir_path: Option<&str>) -> Result<HostDirectoryLis
         }
     }
 
-    directories.sort_by(|a, b| {
-        b.has_compose.cmp(&a.has_compose).then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        })
-    });
-    files.sort_by(|a, b| {
-        b.guardrail
-            .is_allowed()
-            .cmp(&a.guardrail.is_allowed())
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-    });
+    sort_dir_entries_and_files(&mut directories, &mut files);
 
     let parent_path = resolved.parent().map(|p| p.display().to_string());
     Ok(HostDirectoryListing {
@@ -716,13 +712,15 @@ pub fn load_local_stack_workspace(dir_path: &str) -> Result<HostStackWorkspace, 
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if !ft.is_file() {
+        let path = entry.path();
+        let is_regular = ft.is_file() || (ft.is_symlink() && path.is_file());
+        if !is_regular {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let pre_guard = classify_stack_file(&name, size_bytes, None);
         if !pre_guard.is_allowed() {
             files.push(HostWorkspaceFile {
@@ -853,13 +851,14 @@ pub fn collect_importable_local_stack_files(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if !ft.is_file() {
+        let path = entry.path();
+        if !(ft.is_file() || (ft.is_symlink() && path.is_file())) {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if !classify_stack_file(&name, size_bytes, None).is_allowed() {
             continue;
         }
@@ -1072,4 +1071,39 @@ pub fn cpu_percent_from_ticks(prev: (u64, u64), curr: (u64, u64)) -> Option<f64>
         return None;
     }
     Some(((busy_delta as f64 / total_delta as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_entry_name_rejects_traversal_and_control_bytes() {
+        assert!(validate_remote_entry_name("compose.yml").is_ok());
+        assert!(validate_remote_entry_name(".env.production").is_ok());
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "foo\0bar",
+            "line\nbreak",
+            "cr\rtest",
+        ] {
+            assert!(
+                validate_remote_entry_name(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_script_allows_symlinked_regular_files() {
+        let script = build_load_workspace_script("/srv/stacks/web").unwrap();
+        assert!(!script.contains("[ ! -L"));
+        assert!(script.contains("[ -f \"$entry\" ]"));
+    }
 }

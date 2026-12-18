@@ -275,7 +275,7 @@ pub fn render_terminal_surface(
         } else {
             tokens.line_hairline
         })
-        .font_family("JetBrains Mono")
+        .font_family("JetBrainsMono Nerd Font")
         .text_size(px(12.0))
         .cursor_text()
         .on_mouse_down(

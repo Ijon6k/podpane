@@ -231,7 +231,7 @@ pub fn render_storage_prune(
                                     )
                                     .child(
                                         div()
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(11.0))
                                             .text_color(tokens.text_muted)
                                             .child(format!(
@@ -317,7 +317,7 @@ pub fn render_storage_prune(
                                             .child(
                                                 div()
                                                     .text_size(px(13.0))
-                                                    .font_family("JetBrains Mono")
+                                                    .font_family("JetBrainsMono Nerd Font")
                                                     .text_color(tokens.text_primary)
                                                     .child(value_text),
                                             ),

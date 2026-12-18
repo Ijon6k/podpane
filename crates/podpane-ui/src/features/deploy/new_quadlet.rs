@@ -90,7 +90,7 @@ pub fn render_new_quadlet(state: &AppState, cx: &mut Context<crate::shell::AppRo
                             .p(px(10.0))
                             .rounded(tokens.radius_control)
                             .bg(tokens.bg_inset)
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(12.0))
                             .text_color(tokens.text_secondary)
                             .child(format!(
@@ -191,7 +191,7 @@ pub fn render_new_quadlet(state: &AppState, cx: &mut Context<crate::shell::AppRo
                             .p(px(12.0))
                             .rounded(tokens.radius_control)
                             .bg(tokens.bg_inset)
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(12.0))
                             .text_color(tokens.text_secondary)
                             .child(preview_ini),

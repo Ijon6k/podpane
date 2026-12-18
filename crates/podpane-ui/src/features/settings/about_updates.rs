@@ -160,7 +160,7 @@ pub fn render_about_updates(
                                 .child(
                                     div()
                                         .text_size(px(12.5))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_primary)
                                         .child("github.com/ijon6k/podpane"),
                                 ),

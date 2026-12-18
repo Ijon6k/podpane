@@ -127,7 +127,7 @@ impl RenderOnce for NavItem {
                 .when_some(self.count.filter(|c| *c > 0), |this, count| {
                     this.child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(11.0))
                             .text_color(tokens.text_muted)
                             .child(count.to_string()),

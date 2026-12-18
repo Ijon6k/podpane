@@ -48,25 +48,34 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dir_to_load = self.state.update(cx, |s, _| {
+        let (dir_to_load, already_populated) = self.state.update(cx, |s, _| {
             s.navigate(AppRoute::Deploy);
             s.deploy_sub_tab = crate::state::DeploySubTab::Compose;
-            if let Some(folder) = s.stack_folders.iter().find(|f| f.name == stack_name) {
-                if folder.files.is_empty() && !folder.directory.is_empty() {
-                    Some(folder.directory.clone())
-                } else {
+            let has_engine = s.engine.is_some();
+            let host_connected = s
+                .active_host()
+                .is_some_and(|h| matches!(h.status, HostStatus::Connected { .. }));
+            if let Some((dir, has_files)) = s
+                .stack_folders
+                .iter()
+                .find(|f| f.name == stack_name)
+                .map(|f| (f.directory.clone(), !f.files.is_empty()))
+            {
+                if has_files {
                     s.select_stack_folder_in_ui(stack_name);
-                    None
                 }
+                let should_load = !dir.is_empty() && (!has_files || (has_engine && host_connected));
+                (should_load.then_some(dir), has_files)
             } else {
-                None
+                (None, false)
             }
         });
-        if let Some(dir) = dir_to_load {
-            self.trigger_open_host_stack(dir, window, cx);
-        } else {
+        if already_populated {
             self.sync_stack_editor_from_state(window, cx);
             cx.notify();
+        }
+        if let Some(dir) = dir_to_load {
+            self.trigger_open_host_stack(dir, window, cx);
         }
     }
 
@@ -205,10 +214,16 @@ impl AppRoot {
         } else {
             StackSourceKind::LocalFolder
         };
+        let task_id = format!("open-stack:{dir_path}");
         self.state.update(cx, |s, _| {
             s.host_browser_loading = false;
             s.close_overlay();
             s.compose_busy_message = Some(format!("Loading {dir_path}..."));
+            s.start_background_task(
+                task_id.clone(),
+                "Opening Stack Folder",
+                format!("Reading files from {dir_path}..."),
+            );
         });
         cx.notify();
 
@@ -221,16 +236,33 @@ impl AppRoot {
             let _ = this.update_in(cx, |app_root, window, cx| {
                 match res {
                     Ok(ws) => {
+                        let file_count = ws.files.len();
+                        let ws_name = ws.name.clone();
+                        let ws_dir = ws.directory.clone();
                         app_root.state.update(cx, |s, _| {
                             s.apply_host_stack_workspace(ws, source_kind);
-                            s.status_notice = Some(format!("Opened stack workspace {dir_path}"));
+                            let detail = if file_count == 0 {
+                                format!("{ws_dir} (no editable text files found)")
+                            } else {
+                                format!("{file_count} files loaded from {ws_dir}")
+                            };
+                            s.finish_background_task_success(
+                                &task_id,
+                                format!("Opened {ws_name}"),
+                                Some(detail),
+                            );
                         });
                         app_root.sync_stack_editor_from_state(window, cx);
                     }
                     Err(err) => {
+                        let err_str = err.to_string();
                         app_root.state.update(cx, |s, _| {
                             s.compose_busy_message = None;
-                            s.status_notice = Some(format!("Failed opening {dir_path}: {err}"));
+                            s.finish_background_task_error(
+                                &task_id,
+                                format!("Failed opening {dir_path}"),
+                                err_str,
+                            );
                         });
                     }
                 }

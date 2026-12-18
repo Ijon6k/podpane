@@ -160,7 +160,7 @@ pub fn render_workloads(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                         )
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(12.0))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(tokens.text_primary)
@@ -186,7 +186,7 @@ pub fn render_workloads(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                         )
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(12.0))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(tokens.status_amber)
@@ -356,7 +356,7 @@ pub fn render_workloads(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     .child(
                                         div()
                                             .w(px(68.0))
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(11.0))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(tokens.text_primary)
@@ -365,7 +365,7 @@ pub fn render_workloads(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     .child(
                                         div()
                                             .w(px(82.0))
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(11.0))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(tokens.text_primary)
@@ -374,7 +374,7 @@ pub fn render_workloads(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     .child(
                                         div()
                                             .w(px(128.0))
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(11.0))
                                             .text_color(tokens.text_muted)
                                             .child(format_net_pair(total_rx, total_tx)),
@@ -382,7 +382,7 @@ pub fn render_workloads(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     .child(
                                         div()
                                             .w(px(52.0))
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(11.0))
                                             .text_color(tokens.text_muted)
                                             .child(total_pids.to_string()),
@@ -478,7 +478,7 @@ fn render_live_chart_card(
                         )
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(18.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary)
@@ -487,7 +487,7 @@ fn render_live_chart_card(
                 )
                 .child(
                     div()
-                        .font_family("JetBrains Mono")
+                        .font_family("JetBrainsMono Nerd Font")
                         .text_size(px(11.0))
                         .text_color(tokens.text_muted)
                         .child(right_note),
@@ -595,7 +595,7 @@ fn render_workload_row(
                 .when(indented, |w| {
                     w.pl(px(12.0)).child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family("JetBrainsMono Nerd Font")
                             .text_size(px(11.0))
                             .text_color(tokens.text_muted)
                             .child("└─"),
@@ -642,7 +642,7 @@ fn render_workload_row(
         .child(
             div()
                 .w(px(68.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .child(format!("{:.1}%", c.cpu_percent)),
@@ -650,7 +650,7 @@ fn render_workload_row(
         .child(
             div()
                 .w(px(82.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .child(format_bytes_compact(c.memory_bytes)),
@@ -658,7 +658,7 @@ fn render_workload_row(
         .child(
             div()
                 .w(px(128.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_muted)
                 .truncate()
@@ -667,7 +667,7 @@ fn render_workload_row(
         .child(
             div()
                 .w(px(52.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_muted)
                 .child(if c.pids > 0 {

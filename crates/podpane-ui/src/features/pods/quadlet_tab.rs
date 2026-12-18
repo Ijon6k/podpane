@@ -176,7 +176,7 @@ pub fn render_quadlet_tab(state: &AppState, cx: &mut Context<crate::shell::AppRo
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .font_family("JetBrains Mono")
+                                                    .font_family("JetBrainsMono Nerd Font")
                                                     .text_size(px(11.0))
                                                     .text_color(tokens.text_muted)
                                                     .child(format!("-> {}", unit.service_name)),
@@ -304,7 +304,7 @@ pub fn render_quadlet_tab(state: &AppState, cx: &mut Context<crate::shell::AppRo
                                             .p(px(10.0))
                                             .rounded(tokens.radius_control)
                                             .bg(tokens.bg_inset)
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(12.0))
                                             .text_color(tokens.text_secondary)
                                             .child(src_text),
@@ -333,7 +333,7 @@ pub fn render_quadlet_tab(state: &AppState, cx: &mut Context<crate::shell::AppRo
                                             .p(px(10.0))
                                             .rounded(tokens.radius_control)
                                             .bg(tokens.bg_inset)
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(12.0))
                                             .text_color(tokens.text_secondary)
                                             .child(gen_text),
@@ -428,7 +428,7 @@ fn render_journal_panel(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                 .p(px(10.0))
                 .rounded(tokens.radius_control)
                 .bg(tokens.bg_inset)
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .flex()
                 .flex_col()

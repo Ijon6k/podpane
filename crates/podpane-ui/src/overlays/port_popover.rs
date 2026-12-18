@@ -124,7 +124,7 @@ pub fn render_port_popover(
                                         .gap(px(2.0))
                                         .child(
                                             div()
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_size(px(12.0))
                                                 .text_color(tokens.text_primary)
                                                 .child(format!(
@@ -135,7 +135,7 @@ pub fn render_port_popover(
                                         .when_some(active_tunnel.clone(), |col, info| {
                                             col.child(
                                                 div()
-                                                    .font_family("JetBrains Mono")
+                                                    .font_family("JetBrainsMono Nerd Font")
                                                     .text_size(px(11.0))
                                                     .text_color(tokens.status_green)
                                                     .child(format!(

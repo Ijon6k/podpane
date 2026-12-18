@@ -478,7 +478,7 @@ pub fn render_browse_host_folder_modal(
                                                         )
                                                         .child(
                                                             div()
-                                                                .font_family("JetBrains Mono")
+                                                                .font_family("JetBrainsMono Nerd Font")
                                                                 .text_size(px(10.0))
                                                                 .text_color(tokens.text_muted)
                                                                 .child(right_label),
@@ -528,7 +528,7 @@ pub fn render_browse_host_folder_modal(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_size(px(11.0))
                                 .text_color(tokens.text_muted)
                                 .truncate()

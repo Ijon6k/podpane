@@ -118,7 +118,9 @@ impl RenderOnce for StatusBadge {
             .rounded(tokens.radius_kbd)
             .bg(bg)
             .when_some(border, |this, b| this.border_1().border_color(b))
-            .when(self.mono, |this| this.font_family("JetBrains Mono"))
+            .when(self.mono, |this| {
+                this.font_family("JetBrainsMono Nerd Font")
+            })
             .text_size(px(11.0))
             .line_height(px(16.0))
             .font_weight(gpui_kit::FontWeight::MEDIUM)

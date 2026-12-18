@@ -96,7 +96,7 @@ pub fn render_container_builder(
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .font_family("JetBrains Mono")
+                                .font_family("JetBrainsMono Nerd Font")
                                 .text_color(tokens.text_primary)
                                 .child(raw_cmd),
                         )
@@ -169,7 +169,7 @@ fn field_box(cx: &gpui_kit::App, label: &str, value: &str) -> impl IntoElement {
         .child(
             div()
                 .text_size(px(12.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_color(tokens.text_primary)
                 .child(value.to_string()),
         )

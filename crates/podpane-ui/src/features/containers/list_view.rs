@@ -98,7 +98,7 @@ pub fn render_containers_list(
                             )
                             .child(
                                 div()
-                                    .font_family("JetBrains Mono")
+                                    .font_family("JetBrainsMono Nerd Font")
                                     .text_size(px(11.0))
                                     .text_color(tokens.text_muted)
                                     .child(format!("{running} / {} running", items.len())),
@@ -262,7 +262,7 @@ fn render_container_row(
             div()
                 .flex_1()
                 .min_w(px(140.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .truncate()
@@ -273,7 +273,7 @@ fn render_container_row(
                 .id(format!("ctr-port-{}", ctr.id.as_str()))
                 .test_support()
                 .w(px(120.0))
-                .font_family("JetBrains Mono")
+                .font_family("JetBrainsMono Nerd Font")
                 .text_size(px(11.0))
                 .text_color(tokens.text_secondary)
                 .truncate()

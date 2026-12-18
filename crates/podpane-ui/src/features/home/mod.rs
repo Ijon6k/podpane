@@ -181,7 +181,7 @@ pub fn render_home(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) ->
                                     )
                                     .child(
                                         div()
-                                            .font_family("JetBrains Mono")
+                                            .font_family("JetBrainsMono Nerd Font")
                                             .text_size(px(12.0))
                                             .text_color(tokens.text_secondary)
                                             .child(stack.cpu_text.clone()),
@@ -512,7 +512,7 @@ fn render_socket_doctor_home(
                         .border_color(tokens.line_hairline)
                         .flex()
                         .items_center()
-                        .font_family("JetBrains Mono")
+                        .font_family("JetBrainsMono Nerd Font")
                         .text_size(px(12.0))
                         .text_color(tokens.status_amber)
                         .child(fix_cmd),

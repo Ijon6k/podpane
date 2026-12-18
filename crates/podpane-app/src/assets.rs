@@ -35,10 +35,10 @@ pub fn embedded_fonts() -> Vec<Cow<'static, [u8]>> {
             "../../../assets/fonts/PlusJakartaSans-SemiBold.ttf"
         )),
         Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/JetBrainsMono-Regular.ttf"
+            "../../../assets/fonts/JetBrainsMonoNerdFont-Regular.ttf"
         )),
         Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/JetBrainsMono-Medium.ttf"
+            "../../../assets/fonts/JetBrainsMonoNerdFont-Medium.ttf"
         )),
     ]
 }

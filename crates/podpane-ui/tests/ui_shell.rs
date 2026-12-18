@@ -677,6 +677,27 @@ fn topology_modes_zoom_and_node_highlight(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         root.update(cx, |app_root, cx| {
             app_root.state().update(cx, |s, _| {
+                let mut podman = HostProfile::new(
+                    HostId::new("topo-podman"),
+                    "Fedora-41",
+                    RuntimeKind::PodmanRootless,
+                    HostTransport::LocalUnixSocket {
+                        path: std::path::PathBuf::from("/run/user/1000/podman/podman.sock"),
+                    },
+                );
+                podman.status = podpane_core::model::HostStatus::Connected { rtt_ms: Some(1) };
+                let mut docker = HostProfile::new(
+                    HostId::new("topo-docker"),
+                    "DockerHost",
+                    RuntimeKind::Docker,
+                    HostTransport::LocalUnixSocket {
+                        path: std::path::PathBuf::from("/var/run/docker.sock"),
+                    },
+                );
+                docker.status = podpane_core::model::HostStatus::Connected { rtt_ms: Some(1) };
+                s.hosts = vec![podman, docker];
+                s.select_host(HostId::new("topo-podman"));
+
                 let mut api = ContainerSummary::new(
                     ContainerId::new("c1"),
                     "api-gateway",
@@ -696,6 +717,7 @@ fn topology_modes_zoom_and_node_highlight(cx: &mut TestAppContext) {
                     "api.service",
                     SystemdScope::UserRootless,
                 ));
+                s.rebuild_topology_cache();
             });
         });
 
@@ -703,7 +725,26 @@ fn topology_modes_zoom_and_node_highlight(cx: &mut TestAppContext) {
         window.click("nav-topology", cx);
         assert_eq!(
             root.read(cx).state().read(cx).topology_mode,
-            TopologyMode::Compose
+            TopologyMode::Overview
+        );
+
+        window.click(("topo-node", 0_usize), cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .selected_topology_node
+                .is_some()
+        );
+        assert!(window.find("topo-detail-panel").bounds().size.width > px(0.0));
+
+        window.click("topo-detail-close", cx);
+        assert!(
+            root.read(cx)
+                .state()
+                .read(cx)
+                .selected_topology_node
+                .is_none()
         );
 
         window.click("topo-zoom-in", cx);
@@ -723,6 +764,18 @@ fn topology_modes_zoom_and_node_highlight(cx: &mut TestAppContext) {
 
         window.click("topo-zoom-reset", cx);
         assert!((root.read(cx).state().read(cx).topology_zoom - 1.0).abs() < 0.01);
+
+        // Switching to a Docker host resets Podman-only mode back to Overview.
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                s.select_host(HostId::new("topo-docker"));
+            });
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            root.read(cx).state().read(cx).topology_mode,
+            TopologyMode::Overview
+        );
     })
     .unwrap();
 }
@@ -1498,6 +1551,76 @@ fn containers_row_click_disabled_optimistic_toast_image_unused_and_ssh_prompt_wo
         window.render_frame(cx);
         assert!(window.find("ssh-password-prompt-modal").bounds().size.width > px(0.0));
         window.press("escape", cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn recent_stacks_are_host_scoped_and_persisted_in_settings(cx: &mut TestAppContext) {
+    let (handle, root) = open_test_root(cx);
+
+    cx.update_window(handle.into(), |_, _, cx| {
+        root.update(cx, |app_root, cx| {
+            app_root.state().update(cx, |s, _| {
+                let host_a = HostProfile::new(
+                    HostId::new("wsl-fedora"),
+                    "Fedora",
+                    RuntimeKind::PodmanRootless,
+                    HostTransport::WslDistro {
+                        distro_name: "Fedora".to_string(),
+                        socket_path: "/run/user/1000/podman/podman.sock".to_string(),
+                    },
+                );
+                let host_b = HostProfile::new(
+                    HostId::new("ssh-debian"),
+                    "Debian",
+                    RuntimeKind::Docker,
+                    HostTransport::RemoteSsh {
+                        alias: "debian".to_string(),
+                        hostname: "192.168.1.44".to_string(),
+                        port: 22,
+                        user: "pixy".to_string(),
+                        auth_method: SshAuthMethod::Auto,
+                        identity_file: None,
+                        proxy_jump: None,
+                        socket_path: None,
+                    },
+                );
+                s.hosts = vec![host_a, host_b];
+                s.select_host(HostId::new("wsl-fedora"));
+
+                s.apply_host_stack_workspace(
+                    podpane_engine::HostStackWorkspace {
+                        name: "memos".to_string(),
+                        directory: "/home/pixy/stacks/memos".to_string(),
+                        branch: None,
+                        files: vec![podpane_engine::HostWorkspaceFile {
+                            name: "compose.yml".to_string(),
+                            size_bytes: 24,
+                            content: "services:\n  app:\n    image: alpine\n".to_string(),
+                            guardrail: podpane_engine::StackFileGuardrail::Allowed,
+                        }],
+                    },
+                    podpane_ui::state::StackSourceKind::LocalFolder,
+                );
+                assert_eq!(s.stack_folders.len(), 1);
+                assert_eq!(s.settings.recent_stacks.len(), 1);
+                assert_eq!(
+                    s.settings.recent_stacks[0].host_id,
+                    HostId::new("wsl-fedora")
+                );
+
+                // Switching to Debian hides Fedora's stack folders.
+                s.select_host(HostId::new("ssh-debian"));
+                assert!(s.stack_folders.is_empty());
+
+                // Switching back to Fedora restores the persisted recent stack & cached files.
+                s.select_host(HostId::new("wsl-fedora"));
+                assert_eq!(s.stack_folders.len(), 1);
+                assert_eq!(s.stack_folders[0].name, "memos");
+                assert_eq!(s.stack_folders[0].files.len(), 1);
+            });
+        });
     })
     .unwrap();
 }

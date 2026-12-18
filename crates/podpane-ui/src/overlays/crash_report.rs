@@ -111,7 +111,7 @@ pub fn render_crash_report_modal(
                                         .child(
                                             div()
                                                 .text_size(px(12.0))
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_color(tokens.text_primary)
                                                 .child(file_name),
                                         )
@@ -120,7 +120,7 @@ pub fn render_crash_report_modal(
                                 .child(
                                     div()
                                         .text_size(px(11.5))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_secondary)
                                         .child(summary_lines),
                                 ),

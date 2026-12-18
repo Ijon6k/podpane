@@ -120,7 +120,7 @@ pub fn render_processes(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     div()
                                         .w(px(68.0))
                                         .text_size(px(11.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_muted)
                                         .child(proc_entry.pid.clone()),
                                 )
@@ -128,7 +128,7 @@ pub fn render_processes(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     div()
                                         .w(px(72.0))
                                         .text_size(px(11.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_muted)
                                         .truncate()
                                         .child(proc_entry.user.clone()),
@@ -137,7 +137,7 @@ pub fn render_processes(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     div()
                                         .w(px(64.0))
                                         .text_size(px(11.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_primary)
                                         .child(proc_entry.cpu.clone()),
                                 )
@@ -145,7 +145,7 @@ pub fn render_processes(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                     div()
                                         .w(px(72.0))
                                         .text_size(px(11.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_secondary)
                                         .child(proc_entry.memory.clone()),
                                 )
@@ -154,7 +154,7 @@ pub fn render_processes(state: &AppState, cx: &mut Context<crate::shell::AppRoot
                                         .flex_1()
                                         .min_w(px(140.0))
                                         .text_size(px(12.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_secondary)
                                         .truncate()
                                         .child(proc_entry.command.clone()),

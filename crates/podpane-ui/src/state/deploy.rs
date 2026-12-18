@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use podpane_core::cli_import::parse_run_command;
 use podpane_core::model::{ContainerId, ContainerState, ContainerSummary, HostStatus};
 use podpane_core::safety::{WriteLockGuard, WriteLockMode};
+use podpane_core::settings::RecentStackEntry;
 use podpane_engine::{
     ComposeAction, EngineError, FileEditability, HostStackWorkspace, SessionKey, SessionKind,
-    StackFileGuardrail, StaticRuntime, StaticSiteSpec, TopologyGraph, build_compose_command,
-    build_git_clone_command, build_git_pull_rebuild_command, build_topology_graph,
-    calculate_dry_run_prune, check_stack_file_editable, generate_static_dockerfile,
-    load_local_stack_workspace,
+    StackFileGuardrail, StaticRuntime, StaticSiteSpec, TopologyGraph, TopologyMode,
+    build_compose_command, build_git_clone_command, build_git_pull_rebuild_command,
+    build_topology_graph, calculate_dry_run_prune, check_stack_file_editable,
+    generate_static_dockerfile, load_local_stack_workspace,
 };
 
 use super::AppState;
@@ -114,6 +115,7 @@ impl AppState {
             .or_else(|| files.first().map(|f| f.path.clone()));
 
         let folder_name = ws.name.clone();
+        let has_branch = ws.branch.is_some();
         let item = StackFolderItem {
             name: folder_name.clone(),
             directory: ws.directory.clone(),
@@ -128,15 +130,56 @@ impl AppState {
             .iter()
             .position(|s| s.directory == ws.directory || s.name == folder_name)
         {
-            self.stack_folders[existing_idx] = item;
+            self.stack_folders[existing_idx] = item.clone();
         } else {
-            self.stack_folders.insert(0, item);
+            self.stack_folders.insert(0, item.clone());
+        }
+        if let Some(host_id) = self.active_host_id.clone()
+            && !ws.directory.is_empty()
+        {
+            self.stack_workspace_cache
+                .insert((host_id, ws.directory.clone()), item);
+            let is_git = source_kind == StackSourceKind::GitRepo || has_branch;
+            self.record_recent_stack(&folder_name, &ws.directory, is_git);
         }
         self.selected_stack_folder = Some(folder_name);
         self.open_stack_tabs = open_tabs;
         self.selected_stack_file = primary_file;
         self.compose_new_file_open = false;
         self.compose_busy_message = None;
+    }
+
+    /// Upserts a recent stack entry for the active host in persisted `settings.json` (max 20/host).
+    pub fn record_recent_stack(&mut self, name: &str, directory: &str, is_git: bool) {
+        let Some(host_id) = self.active_host_id.clone() else {
+            return;
+        };
+        let clean_dir = directory.trim();
+        if clean_dir.is_empty() {
+            return;
+        }
+        self.settings
+            .recent_stacks
+            .retain(|r| !(r.host_id == host_id && r.directory == clean_dir));
+        self.settings.recent_stacks.insert(
+            0,
+            RecentStackEntry {
+                host_id: host_id.clone(),
+                name: name.to_string(),
+                directory: clean_dir.to_string(),
+                is_git,
+            },
+        );
+        let mut seen_for_host = 0_usize;
+        self.settings.recent_stacks.retain(|r| {
+            if r.host_id == host_id {
+                seen_for_host += 1;
+                seen_for_host <= 20
+            } else {
+                true
+            }
+        });
+        self.persist_settings();
     }
 
     pub fn select_stack_folder_in_ui(&mut self, folder_name: &str) {
@@ -401,12 +444,19 @@ impl AppState {
                         .stack_folders
                         .iter_mut()
                         .find(|s| &s.name == stack_name)
-                    && let Some(file) = folder.files.iter_mut().find(|f| &f.path == file_path)
                 {
-                    file.size_bytes = content.len();
-                    file.content = content;
-                    file.modified = false;
-                    self.status_notice = Some(format!("Saved {file_path}"));
+                    if let Some(file) = folder.files.iter_mut().find(|f| &f.path == file_path) {
+                        file.size_bytes = content.len();
+                        file.content = content;
+                        file.modified = false;
+                        self.status_notice = Some(format!("Saved {file_path}"));
+                    }
+                    if let Some(host_id) = self.active_host_id.clone()
+                        && !folder.directory.is_empty()
+                    {
+                        self.stack_workspace_cache
+                            .insert((host_id, folder.directory.clone()), folder.clone());
+                    }
                 }
             }
             FileEditability::TooLarge {
@@ -524,7 +574,27 @@ impl AppState {
         self.active_overlay = ActiveOverlay::None;
     }
 
+    pub fn rebuild_topology_cache(&mut self) {
+        self.cached_topology = Some(build_topology_graph(
+            self.topology_mode,
+            &self.host_snapshot(),
+        ));
+    }
+
+    pub fn set_topology_mode(&mut self, mode: TopologyMode) {
+        if self.topology_mode != mode {
+            self.topology_mode = mode;
+            self.selected_topology_node = None;
+            self.rebuild_topology_cache();
+        }
+    }
+
     pub fn topology_graph(&self) -> TopologyGraph {
+        if let Some(cached) = &self.cached_topology
+            && cached.mode == self.topology_mode
+        {
+            return cached.clone();
+        }
         build_topology_graph(self.topology_mode, &self.host_snapshot())
     }
 

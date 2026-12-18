@@ -120,7 +120,7 @@ pub fn render_events(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) 
                                         .child(
                                             div()
                                                 .text_size(px(11.0))
-                                                .font_family("JetBrains Mono")
+                                                .font_family("JetBrainsMono Nerd Font")
                                                 .text_color(tokens.text_muted)
                                                 .child(evt.actor_id.clone()),
                                         ),
@@ -128,7 +128,7 @@ pub fn render_events(state: &AppState, cx: &mut Context<crate::shell::AppRoot>) 
                                 .child(
                                     div()
                                         .text_size(px(11.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family("JetBrainsMono Nerd Font")
                                         .text_color(tokens.text_muted)
                                         .child(format_utc_hms(evt.timestamp_unix)),
                                 )

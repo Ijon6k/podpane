@@ -402,7 +402,7 @@ pub fn render_inspector_drawer(
                     .bg(tokens.bg_inset)
                     .overflow_y_scrollbar()
                     .p(px(12.0))
-                    .font_family("JetBrains Mono")
+                    .font_family("JetBrainsMono Nerd Font")
                     .text_size(px(12.0))
                     .line_height(px(18.0))
                     .when_some(active_session, |body, session| {
