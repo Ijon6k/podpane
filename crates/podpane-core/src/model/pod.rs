@@ -19,6 +19,9 @@ pub struct PodSummary {
     pub shared_namespaces: Vec<String>,
     pub ports: Vec<String>,
     pub container_count: usize,
+    /// Container names reported by the runtime for this pod, when available.
+    #[serde(default)]
+    pub container_names: Vec<String>,
 }
 
 impl PodSummary {
@@ -31,6 +34,7 @@ impl PodSummary {
             shared_namespaces: Vec::new(),
             ports: Vec::new(),
             container_count: 0,
+            container_names: Vec::new(),
         }
     }
 }

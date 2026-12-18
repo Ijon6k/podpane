@@ -51,7 +51,12 @@ pub fn render_topology(state: &AppState, cx: &mut Context<crate::shell::AppRoot>
     let host_label = state
         .active_host()
         .map_or_else(|| "Host".to_string(), |h| h.label.clone());
-    let summary_text = format!("{} nodes · {} links", graph.nodes.len(), graph.edges.len());
+    let summary_text = format!(
+        "{} groups · {} nodes · {} links",
+        graph.groups.len(),
+        graph.nodes.len(),
+        graph.edges.len()
+    );
     let mode_buttons: Vec<AnyElement> = {
         let mut out = Vec::with_capacity(modes.len());
         for &mode in modes {

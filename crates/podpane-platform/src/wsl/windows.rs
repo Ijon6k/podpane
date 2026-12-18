@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 
 use crate::error::PlatformError;
 
-use super::parser::{WslDistroInfo, decode_wsl_output, parse_wsl_list_verbose};
+use super::parser::{WslDistroInfo, WslState, decode_wsl_output, parse_wsl_list_verbose};
 use super::{WslProbeResult, parse_wsl_probe_output};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const COLD_START_POLL_ATTEMPTS: usize = 14;
 const COLD_START_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STATE_POLL_ATTEMPTS: usize = 30;
+const STATE_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const WSL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const WSL_START_TIMEOUT: Duration = Duration::from_secs(25);
 const WSL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -112,16 +114,44 @@ pub fn list_distros() -> Result<Vec<WslDistroInfo>, PlatformError> {
     Ok(parse_wsl_list_verbose(&stdout))
 }
 
+pub fn distro_state(distro: &str) -> Result<Option<WslState>, PlatformError> {
+    if distro.is_empty() || distro.contains('\0') {
+        return Err(PlatformError::InvalidIdentifier(distro.to_string()));
+    }
+    Ok(list_distros()?
+        .into_iter()
+        .find(|d| d.name == distro)
+        .map(|d| d.state))
+}
+
 pub fn start_distro(distro: &str) -> Result<(), PlatformError> {
     validate_distro_exists(distro)?;
     let _ = run_wsl_with_timeout(&["-d", distro, "-e", "true"], WSL_START_TIMEOUT)?;
-    Ok(())
+    for _ in 0..STATE_POLL_ATTEMPTS {
+        if distro_state(distro)? == Some(WslState::Running) {
+            return Ok(());
+        }
+        std::thread::sleep(STATE_POLL_INTERVAL);
+    }
+    Err(PlatformError::Wsl(format!(
+        "WSL distro '{distro}' did not reach Running state"
+    )))
 }
 
 pub fn stop_distro(distro: &str) -> Result<(), PlatformError> {
     validate_distro_exists(distro)?;
     let _ = run_wsl_with_timeout(&["--terminate", distro], WSL_STOP_TIMEOUT)?;
-    Ok(())
+    // `wsl --terminate` returns before the VM finishes tearing down; poll the
+    // real state so the UI never reports a stopped distro that is still Running.
+    for _ in 0..STATE_POLL_ATTEMPTS {
+        if !matches!(distro_state(distro)?, Some(WslState::Running)) {
+            return Ok(());
+        }
+        std::thread::sleep(STATE_POLL_INTERVAL);
+    }
+    Err(PlatformError::Wsl(format!(
+        "WSL distro '{distro}' is still Running after terminate"
+    )))
 }
 
 pub fn read_wsl_ssh_config(distro: &str) -> Result<Option<String>, PlatformError> {

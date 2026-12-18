@@ -585,6 +585,8 @@ impl AppState {
         if self.topology_mode != mode {
             self.topology_mode = mode;
             self.selected_topology_node = None;
+            self.topology_pan_x = 0.0;
+            self.topology_pan_y = 0.0;
             self.rebuild_topology_cache();
         }
     }

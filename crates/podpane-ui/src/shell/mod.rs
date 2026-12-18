@@ -354,7 +354,10 @@ impl Render for AppRoot {
                     s.container_menu_open = None;
                     s.ssh_test_feedback = None;
                 });
-                if current == ActiveOverlay::ConnectHost {
+                if matches!(
+                    current,
+                    ActiveOverlay::ConnectHost | ActiveOverlay::EditHost
+                ) {
                     this.clear_ssh_secret_inputs(window, cx);
                 }
                 this.focus_handle.focus(window, cx);

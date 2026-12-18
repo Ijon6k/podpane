@@ -78,6 +78,24 @@ impl AppState {
         self.upsert_toast_loading(task_id, title_str, Some(detail_str));
     }
 
+    pub fn update_background_task(
+        &mut self,
+        id: &str,
+        detail: impl Into<String>,
+        progress: Option<f32>,
+    ) {
+        let detail_str = detail.into();
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        task.detail = detail_str.clone();
+        if let Some(value) = progress {
+            task.progress = value.clamp(0.0, 1.0);
+        }
+        let title = task.title.clone();
+        self.upsert_toast_loading(id, title, Some(detail_str));
+    }
+
     pub fn finish_background_task_success(
         &mut self,
         id: &str,

@@ -1,9 +1,13 @@
 use crate::error::PlatformError;
 
 use super::WslProbeResult;
-use super::parser::WslDistroInfo;
+use super::parser::{WslDistroInfo, WslState};
 
 pub fn list_distros() -> Result<Vec<WslDistroInfo>, PlatformError> {
+    Err(PlatformError::UnsupportedOnOs)
+}
+
+pub fn distro_state(_distro: &str) -> Result<Option<WslState>, PlatformError> {
     Err(PlatformError::UnsupportedOnOs)
 }
 

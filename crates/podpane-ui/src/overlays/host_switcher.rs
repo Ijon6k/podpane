@@ -1,5 +1,4 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
@@ -10,7 +9,7 @@ use podpane_core::model::{HostProfile, HostStatus, HostTransport};
 use crate::components::{IconButton, PaneButton, StatusDot, StatusTone};
 use crate::icons::lucide_icon;
 use crate::overlays::OverlayInputs;
-use crate::state::{ActiveOverlay, AppState};
+use crate::state::{ActiveOverlay, AppState, NotificationSeverity};
 use crate::theme::PodpaneThemeExt;
 
 use super::overlay_card_shell;
@@ -113,7 +112,7 @@ fn render_host_group(
     title: &str,
     hosts: &[&HostProfile],
     state: &AppState,
-    inputs: &OverlayInputs,
+    _inputs: &OverlayInputs,
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> AnyElement {
     let tokens = cx.podpane_theme().tokens.clone();
@@ -121,7 +120,6 @@ fn render_host_group(
         return div().into_any_element();
     }
     let active_id = state.active_host_id.as_ref();
-    let rename_input = inputs.host_rename_input.clone();
 
     div()
         .flex()
@@ -138,16 +136,19 @@ fn render_host_group(
         .children(hosts.iter().map(|host| {
             let is_active = active_id == Some(&host.id);
             let menu_open = state.host_menu_open.as_ref() == Some(&host.id);
-            let is_renaming = state.renaming_host_id.as_ref() == Some(&host.id);
-            let host_id = host.id.clone();
+            let host_id_row = host.id.clone();
             let host_id_menu = host.id.clone();
-            let host_id_rename = host.id.clone();
+            let host_id_edit = host.id.clone();
+            let host_id_reconnect = host.id.clone();
+            let host_id_disconnect = host.id.clone();
             let host_id_refresh = host.id.clone();
             let host_id_delete = host.id.clone();
-            let host_id_save = host.id.clone();
-            let current_label = host.label.clone();
-            let rename_input_for_open = rename_input.clone();
-            let rename_input_for_view = rename_input.clone();
+            let host_label_delete = host.label.clone();
+            let can_disconnect = matches!(
+                &host.transport,
+                HostTransport::RemoteSsh { .. } | HostTransport::WslDistro { .. }
+            );
+            let disconnect_disabled = matches!(host.status, HostStatus::Stopped);
             let (tone, rtt_label) = match &host.status {
                 HostStatus::Connected { rtt_ms } => (
                     StatusTone::Green,
@@ -216,7 +217,7 @@ fn render_host_group(
                             this.state.update(cx, |s, _| {
                                 s.host_menu_open = None;
                                 s.renaming_host_id = None;
-                                s.select_host(host_id.clone());
+                                s.select_host(host_id_row.clone());
                             });
                             this.trigger_host_refresh(cx);
                         }))
@@ -307,7 +308,7 @@ fn render_host_group(
                             )),
                         ),
                 )
-                .when(menu_open && !is_renaming, |col| {
+                .when(menu_open, |col| {
                     col.child(
                         div()
                             .id(format!("host-actions-{}", host.id.as_str()))
@@ -318,31 +319,58 @@ fn render_host_group(
                             .border_1()
                             .border_color(tokens.line_hairline)
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .justify_end()
                             .gap(px(6.0))
                             .child(
                                 PaneButton::new(
-                                    format!("host-rename-btn-{}", host.id.as_str()),
-                                    "Rename",
+                                    format!("host-edit-btn-{}", host.id.as_str()),
+                                    "Edit Host",
                                 )
                                 .secondary()
                                 .compact_height()
                                 .icon(IconName::Pencil)
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        let initial = current_label.clone();
-                                        this.state.update(cx, |s, _| {
-                                            s.renaming_host_id = Some(host_id_rename.clone());
-                                        });
-                                        rename_input_for_open.update(cx, |i, cx| {
-                                            i.set_value(initial, window, cx);
-                                            i.focus(window, cx);
-                                        });
-                                        cx.notify();
+                                        let id = host_id_edit.clone();
+                                        this.open_edit_host(&id, window, cx);
                                     },
                                 )),
                             )
+                            .child(
+                                PaneButton::new(
+                                    format!("host-reconnect-btn-{}", host.id.as_str()),
+                                    "Reconnect",
+                                )
+                                .secondary()
+                                .compact_height()
+                                .icon(IconName::RotateCw)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.trigger_reconnect_host(host_id_reconnect.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .when(can_disconnect, |row| {
+                                row.child(
+                                    PaneButton::new(
+                                        format!("host-disconnect-btn-{}", host.id.as_str()),
+                                        "Disconnect",
+                                    )
+                                    .secondary()
+                                    .compact_height()
+                                    .icon(IconName::X)
+                                    .disabled(disconnect_disabled)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.trigger_disconnect_host(
+                                                host_id_disconnect.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
                                 PaneButton::new(
                                     format!("host-refresh-btn-{}", host.id.as_str()),
@@ -367,75 +395,18 @@ fn render_host_group(
                                     format!("host-delete-btn-{}", host.id.as_str()),
                                     "Delete",
                                 )
-                                .secondary()
+                                .danger()
                                 .compact_height()
                                 .icon(IconName::Trash)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.state.update(cx, |s, _| {
                                             s.remove_host(&host_id_delete);
-                                        });
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                })
-                .when(is_renaming, |col| {
-                    col.child(
-                        div()
-                            .id(format!("host-rename-bar-{}", host.id.as_str()))
-                            .p(px(8.0))
-                            .rounded(tokens.radius_control)
-                            .bg(tokens.bg_inset)
-                            .border_1()
-                            .border_color(tokens.line_strong)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&rename_input_for_view)),
-                            )
-                            .child(
-                                PaneButton::new(
-                                    format!("host-rename-save-{}", host.id.as_str()),
-                                    "Save",
-                                )
-                                .primary()
-                                .compact_height()
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let next_label = this
-                                            .host_rename_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_string();
-                                        this.state.update(cx, |s, _| {
-                                            if !next_label.is_empty() {
-                                                s.rename_host(&host_id_save, next_label);
-                                            }
-                                            s.renaming_host_id = None;
-                                            s.host_menu_open = None;
-                                        });
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                PaneButton::new(
-                                    format!("host-rename-cancel-{}", host.id.as_str()),
-                                    "Cancel",
-                                )
-                                .secondary()
-                                .compact_height()
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.state.update(cx, |s, _| {
-                                            s.renaming_host_id = None;
+                                            s.push_notification(
+                                                NotificationSeverity::Info,
+                                                "Host removed",
+                                                format!("Removed {}", host_label_delete),
+                                            );
                                         });
                                         cx.notify();
                                     },

@@ -148,6 +148,17 @@ pub fn start_distro(distro: &str) -> Result<(), PlatformError> {
     }
 }
 
+pub fn distro_state(distro: &str) -> Result<Option<WslState>, PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::distro_state(distro)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        stub::distro_state(distro)
+    }
+}
+
 pub fn stop_distro(distro: &str) -> Result<(), PlatformError> {
     #[cfg(target_os = "windows")]
     {

@@ -61,8 +61,9 @@ pub use terminal::{
     TerminalColor, TerminalLaunchSpec, TerminalRegistry, TerminalScreenSnapshot, TerminalSpan,
 };
 pub use topology::{
-    TopologyColumn, TopologyEdge, TopologyGraph, TopologyLaneHeader, TopologyMode, TopologyNode,
-    TopologyNodeKind, available_topology_modes, build_topology_graph, is_mode_supported,
+    TopologyColumn, TopologyEdge, TopologyGraph, TopologyGroup, TopologyGroupKind,
+    TopologyLaneHeader, TopologyMode, TopologyNode, TopologyNodeKind, available_topology_modes,
+    build_topology_graph, is_mode_supported,
 };
 pub use updater::{
     GITHUB_RELEASES_LATEST_URL, UpdateCheckOutcome, compare_release_version, fetch_latest_release,

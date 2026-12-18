@@ -3,62 +3,140 @@ use std::collections::HashMap;
 use podpane_core::model::RuntimeKind;
 
 use super::{
-    TopologyColumn, TopologyEdge, TopologyGraph, TopologyLaneHeader, TopologyMode, TopologyNode,
+    TopologyColumn, TopologyEdge, TopologyGraph, TopologyGroup, TopologyGroupKind,
+    TopologyLaneHeader, TopologyMode, TopologyNode,
 };
 
-const ENTRY_X: f32 = 48.0;
-const COMPUTE_X: f32 = 368.0;
-const INFRA_X: f32 = 720.0;
+const GROUP_X: f32 = 32.0;
+const GROUP_TOP: f32 = 78.0;
+const GROUP_PAD_X: f32 = 20.0;
+const GROUP_HEADER_H: f32 = 50.0;
+const LANE_HEADER_H: f32 = 26.0;
+const GROUP_BODY_TOP_GAP: f32 = 6.0;
+const GROUP_BOTTOM_PAD: f32 = 20.0;
+const GROUP_GAP_Y: f32 = 22.0;
+const COLUMN_GAP: f32 = 38.0;
+const NODE_GAP_Y: f32 = 12.0;
+const LANE_GUTTER_PADDING: f32 = 20.0;
 
-const TOP_OFFSET_Y: f32 = 58.0;
-const NODE_GAP_Y: f32 = 16.0;
-const GROUP_GAP_Y: f32 = 14.0;
-const LANE_GUTTER_PADDING: f32 = 22.0;
-
-/// Assigns deterministic O(V + E) layered coordinates and routes orthogonal edge channels.
-pub fn apply_layered_orthogonal_layout(
+/// Assigns deterministic grouped cluster coordinates and routes orthogonal edge channels.
+pub fn apply_grouped_orthogonal_layout(
     mode: TopologyMode,
     runtime: RuntimeKind,
-    mut entries: Vec<TopologyNode>,
-    mut computes: Vec<TopologyNode>,
-    mut infras: Vec<TopologyNode>,
+    mut groups: Vec<TopologyGroup>,
+    mut nodes: Vec<TopologyNode>,
     mut edges: Vec<TopologyEdge>,
 ) -> TopologyGraph {
-    // Sort Compute nodes deterministically by group (stack/pod/quadlet) with active nodes first.
-    computes.sort_by(|a, b| {
-        let ga = a.group_label.as_deref().unwrap_or("");
-        let gb = b.group_label.as_deref().unwrap_or("");
-        ga.cmp(gb)
-            .then_with(|| b.active.cmp(&a.active))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let mut cursor_y = GROUP_TOP;
+    let mut lanes = Vec::new();
 
-    let compute_rank: HashMap<String, usize> = computes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.id.clone(), i))
-        .collect();
+    for group in &mut groups {
+        let member_indices: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.group_id.as_deref() == Some(group.id.as_str()))
+            .map(|(idx, _)| idx)
+            .collect();
 
-    // Fixed 2-pass barycenter ordering (guaranteed linear time, zero convergence loops).
-    sort_by_barycenter(&mut entries, &edges, &compute_rank, false);
-    sort_by_barycenter(&mut infras, &edges, &compute_rank, true);
+        let mut compute_indices: Vec<usize> = member_indices
+            .iter()
+            .copied()
+            .filter(|&i| nodes[i].column == TopologyColumn::Compute)
+            .collect();
+        let mut entry_indices: Vec<usize> = member_indices
+            .iter()
+            .copied()
+            .filter(|&i| nodes[i].column == TopologyColumn::Entry)
+            .collect();
+        let mut infra_indices: Vec<usize> = member_indices
+            .iter()
+            .copied()
+            .filter(|&i| nodes[i].column == TopologyColumn::Infra)
+            .collect();
 
-    layout_column_grouped(&mut entries, ENTRY_X, false);
-    layout_column_grouped(&mut computes, COMPUTE_X, true);
-    layout_column_grouped(&mut infras, INFRA_X, false);
+        compute_indices.sort_by(|&a, &b| {
+            let na = &nodes[a];
+            let nb = &nodes[b];
+            nb.active
+                .cmp(&na.active)
+                .then_with(|| na.label.cmp(&nb.label))
+                .then_with(|| na.id.cmp(&nb.id))
+        });
+        let compute_rank: HashMap<String, usize> = compute_indices
+            .iter()
+            .enumerate()
+            .map(|(rank, &idx)| (nodes[idx].id.clone(), rank))
+            .collect();
 
-    let lanes = build_lane_headers(mode, entries.len(), computes.len(), infras.len());
+        sort_by_barycenter(&mut entry_indices, &nodes, &edges, &compute_rank, false);
+        sort_by_barycenter(&mut infra_indices, &nodes, &edges, &compute_rank, true);
 
-    let mut nodes = Vec::with_capacity(entries.len() + computes.len() + infras.len());
-    nodes.extend(entries);
-    nodes.extend(computes);
-    nodes.extend(infras);
+        let columns = [
+            (TopologyColumn::Entry, entry_indices),
+            (TopologyColumn::Compute, compute_indices),
+            (TopologyColumn::Infra, infra_indices),
+        ];
+
+        let active_columns: Vec<(TopologyColumn, Vec<usize>, f32)> = columns
+            .into_iter()
+            .filter(|(_, indices)| !indices.is_empty())
+            .map(|(col, indices)| {
+                let width = indices
+                    .iter()
+                    .map(|&idx| nodes[idx].width)
+                    .fold(0.0_f32, f32::max)
+                    .max(160.0);
+                (col, indices, width)
+            })
+            .collect();
+
+        let widths_sum: f32 = active_columns.iter().map(|(_, _, w)| *w).sum();
+        let gaps = COLUMN_GAP * (active_columns.len().saturating_sub(1) as f32);
+        group.x = GROUP_X;
+        group.y = cursor_y;
+        group.width = (GROUP_PAD_X * 2.0 + widths_sum + gaps).max(280.0);
+
+        let lane_y = group.y + GROUP_HEADER_H;
+        let column_top = lane_y + LANE_HEADER_H + GROUP_BODY_TOP_GAP;
+        let mut column_x = group.x + GROUP_PAD_X;
+        let mut max_column_height = 0.0_f32;
+
+        for (column, indices, width) in active_columns {
+            let mut y = column_top;
+            for &idx in &indices {
+                nodes[idx].x = column_x;
+                nodes[idx].y = y;
+                y += nodes[idx].height + NODE_GAP_Y;
+            }
+            let column_height = (y - column_top - NODE_GAP_Y).max(0.0);
+            max_column_height = max_column_height.max(column_height);
+
+            let title = lane_title(group.kind, mode, column);
+            lanes.push(TopologyLaneHeader {
+                column,
+                title: title.to_string(),
+                x: column_x,
+                y: lane_y,
+                count: indices.len(),
+                group_id: Some(group.id.clone()),
+            });
+            column_x += width + COLUMN_GAP;
+        }
+
+        group.height = GROUP_HEADER_H
+            + LANE_HEADER_H
+            + GROUP_BODY_TOP_GAP
+            + max_column_height
+            + GROUP_BOTTOM_PAD;
+        cursor_y = group.y + group.height + GROUP_GAP_Y;
+    }
 
     route_orthogonal_channels(&nodes, &mut edges);
 
     TopologyGraph {
         mode,
         runtime,
+        groups,
         nodes,
         edges,
         lanes,
@@ -66,7 +144,8 @@ pub fn apply_layered_orthogonal_layout(
 }
 
 fn sort_by_barycenter(
-    column_nodes: &mut [TopologyNode],
+    column_indices: &mut [usize],
+    nodes: &[TopologyNode],
     edges: &[TopologyEdge],
     anchor_rank: &HashMap<String, usize>,
     target_side: bool,
@@ -86,101 +165,84 @@ fn sort_by_barycenter(
         }
     }
 
-    column_nodes.sort_by(|a, b| {
+    column_indices.sort_by(|&a, &b| {
+        let na = &nodes[a];
+        let nb = &nodes[b];
         let ba = counts
-            .get(a.id.as_str())
+            .get(na.id.as_str())
             .filter(|c| **c > 0)
-            .map(|c| scores.get(a.id.as_str()).copied().unwrap_or(0.0) / (*c as f32));
+            .map(|c| scores.get(na.id.as_str()).copied().unwrap_or(0.0) / (*c as f32));
         let bb = counts
-            .get(b.id.as_str())
+            .get(nb.id.as_str())
             .filter(|c| **c > 0)
-            .map(|c| scores.get(b.id.as_str()).copied().unwrap_or(0.0) / (*c as f32));
+            .map(|c| scores.get(nb.id.as_str()).copied().unwrap_or(0.0) / (*c as f32));
 
         match (ba, bb) {
-            (Some(sa), Some(sb)) => sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id)),
+            (Some(sa), Some(sb)) => sa.total_cmp(&sb).then_with(|| na.id.cmp(&nb.id)),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)),
+            (None, None) => nb
+                .active
+                .cmp(&na.active)
+                .then_with(|| na.label.cmp(&nb.label))
+                .then_with(|| na.id.cmp(&nb.id)),
         }
     });
 }
 
-fn layout_column_grouped(nodes: &mut [TopologyNode], x: f32, add_group_gap: bool) {
-    let mut current_y = TOP_OFFSET_Y;
-    let mut prev_group: Option<String> = None;
-
-    for node in nodes {
-        if add_group_gap
-            && let Some(prev) = &prev_group
-            && node.group_label.as_ref() != Some(prev)
-        {
-            current_y += GROUP_GAP_Y;
-        }
-        node.x = x;
-        node.y = current_y;
-        current_y += node.height + NODE_GAP_Y;
-        prev_group = node.group_label.clone();
+fn lane_title(
+    kind: TopologyGroupKind,
+    _mode: TopologyMode,
+    column: TopologyColumn,
+) -> &'static str {
+    match (kind, column) {
+        (TopologyGroupKind::Compose, TopologyColumn::Entry) => "Published Ports",
+        (TopologyGroupKind::Compose, TopologyColumn::Compute) => "Compose Services",
+        (TopologyGroupKind::Compose, TopologyColumn::Infra) => "Networks & Volumes",
+        (TopologyGroupKind::Standalone, TopologyColumn::Entry) => "Published Ports",
+        (TopologyGroupKind::Standalone, TopologyColumn::Compute) => "Containers",
+        (TopologyGroupKind::Standalone, TopologyColumn::Infra) => "Networks & Volumes",
+        (TopologyGroupKind::Pod, TopologyColumn::Entry) => "Pod Ports",
+        (TopologyGroupKind::Pod, TopologyColumn::Compute) => "Pod & Member Containers",
+        (TopologyGroupKind::Pod, TopologyColumn::Infra) => "Shared Networks & Volumes",
+        (TopologyGroupKind::Quadlet, TopologyColumn::Entry) => "Systemd Units",
+        (TopologyGroupKind::Quadlet, TopologyColumn::Compute) => "Quadlet Units",
+        (TopologyGroupKind::Quadlet, TopologyColumn::Infra) => "Network & Volume Units",
+        (TopologyGroupKind::Unattached, TopologyColumn::Entry) => "Resources",
+        (TopologyGroupKind::Unattached, TopologyColumn::Compute) => "Resources",
+        (TopologyGroupKind::Unattached, TopologyColumn::Infra) => "Unattached Resources",
     }
-}
-
-fn build_lane_headers(
-    mode: TopologyMode,
-    entry_count: usize,
-    compute_count: usize,
-    infra_count: usize,
-) -> Vec<TopologyLaneHeader> {
-    let (entry_title, compute_title, infra_title) = match mode {
-        TopologyMode::Overview => ("Ingress", "Workloads", "Networks & Storage"),
-        TopologyMode::Compose => ("Exposed Ports", "Compose Services", "Networks & Storage"),
-        TopologyMode::Pod => ("Pod Ingress", "Pods", "Networks"),
-        TopologyMode::Quadlet => ("Systemd Units", "Quadlet Units", "Network & Volume Units"),
-    };
-
-    let mut lanes = Vec::new();
-    if entry_count > 0 {
-        lanes.push(TopologyLaneHeader {
-            column: TopologyColumn::Entry,
-            title: entry_title.to_string(),
-            x: ENTRY_X,
-            count: entry_count,
-        });
-    }
-    if compute_count > 0 {
-        lanes.push(TopologyLaneHeader {
-            column: TopologyColumn::Compute,
-            title: compute_title.to_string(),
-            x: COMPUTE_X,
-            count: compute_count,
-        });
-    }
-    if infra_count > 0 {
-        lanes.push(TopologyLaneHeader {
-            column: TopologyColumn::Infra,
-            title: infra_title.to_string(),
-            x: INFRA_X,
-            count: infra_count,
-        });
-    }
-    lanes
 }
 
 fn route_orthogonal_channels(nodes: &[TopologyNode], edges: &mut [TopologyEdge]) {
-    let node_boxes: HashMap<&str, (TopologyColumn, f32, f32, f32, f32)> = nodes
+    let node_boxes: HashMap<&str, (TopologyColumn, &str, f32, f32, f32, f32)> = nodes
         .iter()
-        .map(|n| (n.id.as_str(), (n.column, n.x, n.y, n.width, n.height)))
+        .map(|n| {
+            (
+                n.id.as_str(),
+                (
+                    n.column,
+                    n.group_id.as_deref().unwrap_or(""),
+                    n.x,
+                    n.y,
+                    n.width,
+                    n.height,
+                ),
+            )
+        })
         .collect();
 
-    // Group edges into left-column -> right-column corridors so each corridor gets staggered bus tracks.
-    let mut corridor_indices: HashMap<(u8, u8), Vec<usize>> = HashMap::new();
+    // Edges sharing a group and column corridor get staggered bus tracks inside that group only.
+    let mut corridor_indices: HashMap<(String, u8, u8), Vec<usize>> = HashMap::new();
     for (idx, edge) in edges.iter().enumerate() {
-        let Some(&(fc, ..)) = node_boxes.get(edge.from_id.as_str()) else {
+        let Some(&(fc, group, ..)) = node_boxes.get(edge.from_id.as_str()) else {
             continue;
         };
         let Some(&(tc, ..)) = node_boxes.get(edge.to_id.as_str()) else {
             continue;
         };
         corridor_indices
-            .entry((fc as u8, tc as u8))
+            .entry((group.to_string(), fc as u8, tc as u8))
             .or_default()
             .push(idx);
     }
@@ -189,10 +251,10 @@ fn route_orthogonal_channels(nodes: &[TopologyNode], edges: &mut [TopologyEdge])
         let total = indices.len().max(1);
         for (slot, edge_idx) in indices.into_iter().enumerate() {
             let edge = &mut edges[edge_idx];
-            let Some(&(_fc, fx, fy, fw, fh)) = node_boxes.get(edge.from_id.as_str()) else {
+            let Some(&(_fc, _fg, fx, fy, fw, fh)) = node_boxes.get(edge.from_id.as_str()) else {
                 continue;
             };
-            let Some(&(_tc, tx, ty, _tw, th)) = node_boxes.get(edge.to_id.as_str()) else {
+            let Some(&(_tc, _tg, tx, ty, _tw, th)) = node_boxes.get(edge.to_id.as_str()) else {
                 continue;
             };
 
@@ -212,7 +274,6 @@ fn route_orthogonal_channels(nodes: &[TopologyNode], edges: &mut [TopologyEdge])
             let lane_fraction = if total <= 1 {
                 0.5
             } else {
-                // Keep slots ordered cleanly inside [0.15, 0.85] across up to 7 parallel tracks.
                 let track = slot % 7;
                 0.15 + (track as f32 / 6.0) * 0.70
             };

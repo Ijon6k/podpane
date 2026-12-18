@@ -270,6 +270,24 @@ fn parse_pod_summary(val: &Value) -> Option<PodSummary> {
         .map(str::to_string);
     if let Some(containers) = val.get("Containers").and_then(Value::as_array) {
         summary.container_count = containers.len();
+        for container in containers {
+            let name = container
+                .as_str()
+                .or_else(|| container.get("Name").and_then(Value::as_str))
+                .or_else(|| {
+                    container
+                        .get("Names")
+                        .and_then(Value::as_array)
+                        .and_then(|names| names.first())
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| container.get("Id").and_then(Value::as_str));
+            if let Some(name) = name {
+                summary
+                    .container_names
+                    .push(name.trim_start_matches('/').to_string());
+            }
+        }
     }
     summary.shared_namespaces = vec!["net".to_string(), "ipc".to_string(), "uts".to_string()];
     Some(summary)

@@ -56,7 +56,7 @@ pub fn render_topology_node_card(
             } else {
                 StatusTone::Muted
             },
-            IconName::Layers,
+            IconName::Terminal,
         ),
         TopologyNodeKind::Network => (
             if node.active {
@@ -76,12 +76,17 @@ pub fn render_topology_node_card(
         ),
     };
 
+    let kind_border = match node.kind {
+        TopologyNodeKind::Pod => tokens.status_amber_line,
+        TopologyNodeKind::QuadletUnit => tokens.line_strong,
+        _ => tokens.line_hairline,
+    };
     let border_color = if is_selected {
         tokens.accent_default
     } else if is_highlighted {
         tokens.line_strong
     } else {
-        tokens.line_hairline
+        kind_border
     };
 
     div()

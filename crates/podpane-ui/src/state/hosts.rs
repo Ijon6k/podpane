@@ -101,6 +101,62 @@ impl AppState {
         self.status_notice = Some(format!("Renamed host to {trimmed}"));
     }
 
+    pub fn mark_host_disconnected(&mut self, host_id: &HostId) {
+        if let Some(host) = self.hosts.iter_mut().find(|h| &h.id == host_id) {
+            host.status = HostStatus::Stopped;
+        }
+        self.host_snapshots.remove(host_id);
+        if self.active_host_id.as_ref() == Some(host_id) {
+            self.clear_active_host_data();
+        }
+    }
+
+    pub fn set_wsl_distro_stopped(&mut self, distro: &str) {
+        let mut ids = Vec::new();
+        for host in &mut self.hosts {
+            if matches!(
+                &host.transport,
+                HostTransport::WslDistro { distro_name, .. } if distro_name == distro
+            ) {
+                host.status = HostStatus::Stopped;
+                ids.push(host.id.clone());
+            }
+        }
+        let active_matches = self
+            .active_host_id
+            .as_ref()
+            .is_some_and(|active| ids.contains(active));
+        for id in ids {
+            self.host_snapshots.remove(&id);
+        }
+        if active_matches {
+            self.clear_active_host_data();
+        }
+    }
+
+    fn clear_active_host_data(&mut self) {
+        self.containers.clear();
+        self.images.clear();
+        self.volumes.clear();
+        self.networks.clear();
+        self.pods.clear();
+        self.pod_count = 0;
+        self.quadlets.clear();
+        self.stacks.clear();
+        self.attention_items.clear();
+        self.anomaly_count = 0;
+        self.container_count = 0;
+        self.telemetry = Default::default();
+        self.storage_breakdown = StorageBreakdown::default();
+        self.top_processes.clear();
+        self.engine_events.clear();
+        self.active_diagnostic = None;
+        self.host_loading = false;
+        self.loading_message = None;
+        let snapshot = self.host_snapshot();
+        self.apply_snapshot_fields(&snapshot);
+    }
+
     pub fn remove_host(&mut self, host_id: &HostId) {
         let removed_label = self
             .hosts

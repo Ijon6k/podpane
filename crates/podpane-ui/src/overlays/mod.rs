@@ -85,7 +85,9 @@ pub fn render_active_overlay(
         .on_click(cx.listener(|this, _, window, cx| {
             let was_ssh_secret_modal = matches!(
                 this.state.read(cx).active_overlay,
-                ActiveOverlay::ConnectHost | ActiveOverlay::SshPasswordPrompt
+                ActiveOverlay::ConnectHost
+                    | ActiveOverlay::EditHost
+                    | ActiveOverlay::SshPasswordPrompt
             );
             this.state.update(cx, |s, _| {
                 s.close_overlay();
@@ -105,6 +107,7 @@ pub fn render_active_overlay(
         }
         ActiveOverlay::HostSwitcher => host_switcher::render_host_switcher(state, inputs, cx),
         ActiveOverlay::ConnectHost => connect_host::render_connect_host(state, inputs, cx),
+        ActiveOverlay::EditHost => connect_host::render_connect_host(state, inputs, cx),
         ActiveOverlay::SshPasswordPrompt => {
             ssh_password_prompt::render_ssh_password_prompt(state, inputs, cx)
         }

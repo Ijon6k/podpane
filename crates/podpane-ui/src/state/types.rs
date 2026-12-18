@@ -542,6 +542,7 @@ pub enum ActiveOverlay {
     CommandPalette,
     HostSwitcher,
     ConnectHost,
+    EditHost,
     SshPasswordPrompt,
     SafeModeUnlock,
     Activity,

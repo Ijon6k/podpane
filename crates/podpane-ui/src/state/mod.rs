@@ -49,6 +49,7 @@ pub struct AppState {
     pub host_snapshots: HashMap<HostId, HostSnapshot>,
     pub host_menu_open: Option<HostId>,
     pub renaming_host_id: Option<HostId>,
+    pub editing_host_id: Option<HostId>,
     pub active_host_id: Option<HostId>,
     pub write_lock: WriteLockMode,
     pub telemetry: HostTelemetry,
@@ -250,6 +251,7 @@ impl AppState {
             host_snapshots: HashMap::new(),
             host_menu_open: None,
             renaming_host_id: None,
+            editing_host_id: None,
             active_host_id,
             write_lock: WriteLockMode::ReadOnly,
             telemetry: HostTelemetry::default(),
@@ -454,6 +456,7 @@ impl AppState {
     pub fn close_overlay(&mut self) {
         self.active_overlay = ActiveOverlay::None;
         self.container_menu_open = None;
+        self.editing_host_id = None;
     }
 
     pub fn unlock_safe_mode(&mut self) {

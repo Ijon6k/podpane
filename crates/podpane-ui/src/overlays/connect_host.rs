@@ -5,12 +5,12 @@ use gpui_kit::{
     AnyElement, AppContext as _, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt as _, div, px,
 };
-use podpane_core::model::SshAuthMethod;
+use podpane_core::model::{HostProfile, SshAuthMethod};
 use zeroize::Zeroizing;
 
 use crate::components::{IconButton, PaneButton};
 use crate::icons::lucide_icon;
-use crate::state::{AppState, ConnectHostMode};
+use crate::state::{ActiveOverlay, AppState, ConnectHostMode};
 use crate::theme::PodpaneThemeExt;
 
 use super::{OverlayInputs, overlay_card_shell};
@@ -21,6 +21,17 @@ pub fn render_connect_host(
     cx: &mut Context<crate::shell::AppRoot>,
 ) -> AnyElement {
     let tokens = cx.podpane_theme().tokens.clone();
+    let editing_host = (state.active_overlay == ActiveOverlay::EditHost)
+        .then(|| {
+            state
+                .editing_host_id
+                .as_ref()
+                .and_then(|id| state.hosts.iter().find(|h| &h.id == id))
+        })
+        .flatten();
+    let is_editing = editing_host.is_some();
+    let editing_is_remote = editing_host.is_some_and(HostProfile::is_remote_ssh);
+    let name_input = inputs.host_rename_input.clone();
     let alias_input = inputs.ssh_alias_input.clone();
     let host_input = inputs.ssh_host_input.clone();
     let port_input = inputs.ssh_port_input.clone();
@@ -53,7 +64,7 @@ pub fn render_connect_host(
                                 .text_size(px(15.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary)
-                                .child("Connect Host"),
+                                .child(if is_editing { "Edit Host" } else { "Connect Host" }),
                         )
                         .child(
                             IconButton::new("close-connect-host", IconName::X).on_click(
@@ -75,27 +86,42 @@ pub fn render_connect_host(
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.0))
-                                .child(mode_chip(
-                                    "mode-ssh",
-                                    "Remote SSH",
-                                    state.connect_mode == ConnectHostMode::RemoteSsh,
-                                    ConnectHostMode::RemoteSsh,
-                                    cx,
-                                ))
-                                .child(mode_chip(
-                                    "mode-wsl",
-                                    "WSL Distro",
-                                    state.connect_mode == ConnectHostMode::WslDistro,
-                                    ConnectHostMode::WslDistro,
-                                    cx,
-                                )),
-                        )
-                        .when(state.connect_mode == ConnectHostMode::RemoteSsh, |body| {
+                        .when(!is_editing, |body| {
                             body.child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(mode_chip(
+                                        "mode-ssh",
+                                        "Remote SSH",
+                                        state.connect_mode == ConnectHostMode::RemoteSsh,
+                                        ConnectHostMode::RemoteSsh,
+                                        cx,
+                                    ))
+                                    .child(mode_chip(
+                                        "mode-wsl",
+                                        "WSL Distro",
+                                        state.connect_mode == ConnectHostMode::WslDistro,
+                                        ConnectHostMode::WslDistro,
+                                        cx,
+                                    )),
+                            )
+                        })
+                        .when(is_editing && !editing_is_remote, |body| {
+                            body.child(labeled_field(
+                                "Display Name *",
+                                Input::new(&name_input),
+                            ))
+                        })
+                        .when(state.connect_mode == ConnectHostMode::RemoteSsh, |body| {
+                            body.when(is_editing, |body| {
+                                body.child(labeled_field(
+                                    "Display Name *",
+                                    Input::new(&name_input),
+                                ))
+                            })
+                            .when(!is_editing, |body| {
+                                body.child(
                                 div()
                                     .px(px(12.0))
                                     .py(px(10.0))
@@ -206,8 +232,9 @@ pub fn render_connect_host(
                                         )
                                     }),
                             )
+                        })
                             .child(labeled_field(
-                                "Name / Alias (optional)",
+                                if is_editing { "SSH Alias" } else { "Name / Alias (optional)" },
                                 Input::new(&alias_input),
                             ))
                             .child(
@@ -455,7 +482,11 @@ pub fn render_connect_host(
                                     .text_size(px(12.0))
                                     .text_color(tokens.text_secondary)
                                     .child(
-                                        "Local WSL2 distributions are auto-discovered in Host Switcher on Windows.",
+                                        if is_editing {
+                                            "Connection settings are discovered automatically for this host. You can change its display name without restarting the machine."
+                                        } else {
+                                            "Local WSL2 distributions are auto-discovered in Host Switcher on Windows."
+                                        },
                                     ),
                             )
                         }),
@@ -508,11 +539,18 @@ pub fn render_connect_host(
                                         })),
                                 )
                                 .child(
-                            PaneButton::new("connect-host-save", "Add Host")
+                            PaneButton::new(
+                                "connect-host-save",
+                                if is_editing { "Save Changes" } else { "Add Host" },
+                            )
                                 .primary()
                                 .disabled(state.ssh_testing)
-                                .icon(IconName::Plus)
+                                .icon(if is_editing { IconName::Check } else { IconName::Plus })
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.state.read(cx).active_overlay == ActiveOverlay::EditHost {
+                                        this.save_edited_host(window, cx);
+                                        return;
+                                    }
                                     let alias = this.ssh_alias_input.read(cx).value().trim().to_string();
                                     let hostname = this.ssh_host_input.read(cx).value().trim().to_string();
                                     let port = this

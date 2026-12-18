@@ -16,7 +16,9 @@ use podpane_platform::keyring::{
     CredentialStore, NativeKeyringStore, ssh_passphrase_account, ssh_password_account,
 };
 use podpane_platform::ssh::{expand_tilde_path, shell_escape};
-use podpane_platform::wsl::{probe_wsl_systemd_and_sockets, start_distro, stop_distro};
+use podpane_platform::wsl::{
+    WslState, distro_state, probe_wsl_systemd_and_sockets, start_distro, stop_distro,
+};
 use tokio::runtime::{Builder, Runtime};
 
 use crate::client::{ContainerEngine, CreateNetworkSpec, ExecResult, GuardedEngine, LogOptions};
@@ -34,7 +36,9 @@ use crate::http_engine::HttpEngineClient;
 use crate::podman::{CreatePodSpec, PodAction, PodmanEngine};
 use crate::pty::SessionMultiplexer;
 use crate::ssh::known_hosts::{default_known_hosts_path, trust_and_save_host_key};
-use crate::ssh::session::{SshConnectConfig, SshJumpTarget, SshRuntimeCredentials, SshSession};
+use crate::ssh::session::{
+    SshConnectConfig, SshJumpTarget, SshReconnectPolicy, SshRuntimeCredentials, SshSession,
+};
 use crate::ssh::sftp::{
     browse_sftp_directory, create_sftp_stack_directory, load_sftp_stack_workspace, mkdir_sftp,
     write_sftp_stack_file,
@@ -559,6 +563,38 @@ impl EngineManager {
         })
     }
 
+    pub fn reset_host_connection(&self, host_id: &HostId) {
+        self.runtime.block_on(async {
+            self.cached_engines.lock().await.remove(host_id);
+            self.ssh_sessions.lock().await.remove(host_id);
+            self.tunnels.lock().await.stop_all_for_host(host_id);
+        });
+        if let Ok(mut guard) = self.resolved_wsl_sockets.lock() {
+            guard.remove(host_id);
+        }
+        if let Ok(mut guard) = self.resolved_ssh_sockets.lock() {
+            guard.remove(host_id);
+        }
+        if let Ok(mut guard) = self.metric_cursors.lock() {
+            guard.remove(host_id);
+        }
+    }
+
+    pub fn disconnect_host(&self, profile: &HostProfile) -> Result<(), Box<DiagnosticError>> {
+        let host_id = profile.id.clone();
+        match &profile.transport {
+            HostTransport::WslDistro { distro_name, .. } => {
+                self.stop_wsl_distro(distro_name)?;
+                self.reset_host_connection(&host_id);
+            }
+            HostTransport::RemoteSsh { .. } => {
+                self.reset_host_connection(&host_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn remove_host_resources(&self, host_id: &HostId) {
         let host_for_tunnels = host_id.clone();
         self.runtime.block_on(async {
@@ -620,8 +656,31 @@ impl EngineManager {
             if let Ok(mut guard) = self.ephemeral_ssh_creds.lock() {
                 guard.remove(host_id);
             }
-        } else if let Ok(mut guard) = self.ephemeral_ssh_creds.lock() {
-            guard.insert(host_id.clone(), creds);
+        } else {
+            // Never leave a previously remembered password behind: otherwise a
+            // host that requires a password would silently auto-connect later.
+            let store = NativeKeyringStore::new();
+            store
+                .delete_secret(&ssh_password_account(host_alias))
+                .map_err(|e| {
+                    EngineError::AuthFailed(format!("could not clear remembered SSH password: {e}"))
+                })?;
+            if let Some(id_path) = identity_file {
+                let expanded = expand_tilde_path(&id_path.to_string_lossy());
+                store
+                    .delete_secret(&ssh_passphrase_account(&format!(
+                        "passphrase:{}",
+                        expanded.display()
+                    )))
+                    .map_err(|e| {
+                        EngineError::AuthFailed(format!(
+                            "could not clear remembered SSH key passphrase: {e}"
+                        ))
+                    })?;
+            }
+            if let Ok(mut guard) = self.ephemeral_ssh_creds.lock() {
+                guard.insert(host_id.clone(), creds);
+            }
         }
 
         Ok(())
@@ -632,6 +691,35 @@ impl EngineManager {
             .lock()
             .map(|guard| guard.contains_key(host_id))
             .unwrap_or(false)
+    }
+
+    pub fn ssh_password_available(&self, host_id: &HostId, host_alias: &str) -> bool {
+        let ephemeral_has_password = self
+            .ephemeral_ssh_creds
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(host_id).and_then(|creds| creds.password.clone()))
+            .is_some_and(|pw| !pw.is_empty());
+        if ephemeral_has_password {
+            return true;
+        }
+        NativeKeyringStore::new()
+            .get_secret(&ssh_password_account(host_alias))
+            .ok()
+            .flatten()
+            .is_some_and(|secret| !secret.is_empty())
+    }
+
+    pub fn forget_remembered_ssh_password(&self, host_alias: &str) {
+        let _ = NativeKeyringStore::new().delete_secret(&ssh_password_account(host_alias));
+    }
+
+    pub fn forget_remembered_ssh_passphrase(&self, identity_file: &Path) {
+        let expanded = expand_tilde_path(&identity_file.to_string_lossy());
+        let _ = NativeKeyringStore::new().delete_secret(&ssh_passphrase_account(&format!(
+            "passphrase:{}",
+            expanded.display()
+        )));
     }
 
     pub fn test_ssh_connection(&self, profile: &HostProfile) -> Result<u32, EngineError> {
@@ -1301,6 +1389,73 @@ impl EngineManager {
     ) -> HostSnapshot {
         let mut effective_profile = profile.clone();
         let mut resolved_socket_path = None;
+        if let HostTransport::WslDistro { distro_name, .. } = &profile.transport {
+            let distro = distro_name.clone();
+            let state = tokio::task::spawn_blocking(move || distro_state(&distro)).await;
+            let state = match state {
+                Ok(Ok(state)) => state,
+                Ok(Err(err)) => {
+                    let endpoint = endpoint_string(&profile.transport);
+                    let diag = diagnose_error(
+                        &profile.label,
+                        &endpoint,
+                        &format!("Failed to read WSL distro state: {err}"),
+                        None,
+                        None,
+                    );
+                    return blank_host_snapshot(
+                        profile,
+                        HostStatus::Error(diag.clone()),
+                        Some(diag),
+                    );
+                }
+                Err(err) => {
+                    let endpoint = endpoint_string(&profile.transport);
+                    let diag = diagnose_error(
+                        &profile.label,
+                        &endpoint,
+                        &format!("WSL state lookup task failed: {err}"),
+                        None,
+                        None,
+                    );
+                    return blank_host_snapshot(
+                        profile,
+                        HostStatus::Error(diag.clone()),
+                        Some(diag),
+                    );
+                }
+            };
+            match state {
+                Some(WslState::Running) => {}
+                Some(_) => {
+                    if let Ok(mut cache) = self.resolved_wsl_sockets.lock() {
+                        cache.remove(&profile.id);
+                    }
+                    self.cached_engines.lock().await.remove(&profile.id);
+                    if let Ok(mut cursor) = self.metric_cursors.lock() {
+                        cursor.remove(&profile.id);
+                    }
+                    // A stopped distro must stay stopped: never run a probe script
+                    // inside it, because that would boot it again.
+                    return blank_host_snapshot(profile, HostStatus::Stopped, None);
+                }
+                None => {
+                    let endpoint = endpoint_string(&profile.transport);
+                    let diag = diagnose_error(
+                        &profile.label,
+                        &endpoint,
+                        &format!("WSL distro '{}' was not found", distro_name),
+                        None,
+                        None,
+                    );
+                    return blank_host_snapshot(
+                        profile,
+                        HostStatus::Error(diag.clone()),
+                        Some(diag),
+                    );
+                }
+            }
+        }
         let has_cached_engine = self.cached_engines.lock().await.contains_key(&profile.id);
         let wsl_probe = if let HostTransport::WslDistro { distro_name, .. } = &profile.transport {
             let cached_sock = if has_cached_engine {
@@ -2381,6 +2536,32 @@ fn output_to_exec_result(out: std::process::Output) -> ExecResult {
     }
 }
 
+fn blank_host_snapshot(
+    profile: &HostProfile,
+    status: HostStatus,
+    diagnostic: Option<DiagnosticError>,
+) -> HostSnapshot {
+    HostSnapshot {
+        host_id: profile.id.clone(),
+        status,
+        runtime: profile.runtime,
+        runtime_version: profile.runtime_version.clone(),
+        containers: Vec::new(),
+        images: Vec::new(),
+        volumes: Vec::new(),
+        networks: Vec::new(),
+        pods: Vec::new(),
+        quadlets: Vec::new(),
+        linger_status: LingerStatus::Unknown,
+        telemetry: HostTelemetry::default(),
+        storage_breakdown: StorageBreakdown::default(),
+        top_processes: Vec::new(),
+        engine_events: Vec::new(),
+        diagnostic,
+        resolved_socket_path: None,
+    }
+}
+
 fn endpoint_string(transport: &HostTransport) -> String {
     match transport {
         HostTransport::LocalUnixSocket { path } => path.display().to_string(),
@@ -2444,13 +2625,44 @@ impl EngineManager {
             identity_file.as_deref(),
             proxy_jump.as_deref(),
         );
+        if *auth_method == SshAuthMethod::Password
+            && !self.ssh_password_available(&profile.id, alias)
+        {
+            return Err(EngineError::AuthFailed(format!(
+                "SSH password required for {}@{}:{}",
+                user, hostname, port
+            )));
+        }
         let ephemeral = self
             .ephemeral_ssh_creds
             .lock()
             .ok()
             .and_then(|m| m.get(&profile.id).cloned());
         let creds = NativeKeyringStore::new();
-        let connected = Arc::new(SshSession::connect(cfg, Some(&creds), ephemeral).await?);
+        let policy = SshReconnectPolicy::default();
+        let mut attempt = 0_u32;
+        const MAX_SSH_CONNECT_ATTEMPTS: u32 = 3;
+        let connected = loop {
+            match SshSession::connect(cfg.clone(), Some(&creds), ephemeral.clone()).await {
+                Ok(session) => break Arc::new(session),
+                Err(err)
+                    if attempt + 1 < MAX_SSH_CONNECT_ATTEMPTS
+                        && matches!(err, EngineError::Ssh(_) | EngineError::Transport(_)) =>
+                {
+                    let delay = policy.backoff_for_attempt(attempt);
+                    attempt += 1;
+                    tracing::warn!(
+                        host = %profile.label,
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        error = %err,
+                        "SSH connect failed; retrying with backoff"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let mut guard = self.ssh_sessions.lock().await;
         guard.insert(profile.id.clone(), Arc::clone(&connected));
         Ok(connected)

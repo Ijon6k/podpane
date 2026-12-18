@@ -1,10 +1,13 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
-    ScrollEvent, Styled, Window, canvas, div, point, px,
+    ScrollEvent, Styled, TestSupportExt as _, Window, canvas, div, point, px,
 };
-use podpane_engine::TopologyGraph;
+use podpane_engine::{TopologyGraph, TopologyGroup, TopologyGroupKind};
 
+use crate::components::{StatusDot, StatusTone};
+use crate::icons::lucide_icon;
 use crate::state::AppState;
 use crate::theme::PodpaneThemeExt;
 
@@ -26,6 +29,10 @@ pub fn render_topology_canvas(
         .as_deref()
         .map(|id| graph.connected_node_ids(id))
         .unwrap_or_default();
+    let selected_group_id = selected_id
+        .as_deref()
+        .and_then(|id| graph.node_by_id(id))
+        .and_then(|node| node.group_id.clone());
 
     struct EdgeRenderItem {
         waypoints: Vec<(f32, f32)>,
@@ -142,25 +149,29 @@ pub fn render_topology_canvas(
                 cx.notify();
             }
         }))
+        .children(graph.groups.iter().map(|group| {
+            let is_selected = selected_group_id.as_deref() == Some(group.id.as_str());
+            render_topology_group_panel(group, zoom, pan_x, pan_y, is_selected, cx)
+        }))
         .child(edges_layer)
         .children(graph.lanes.iter().map(|lane| {
             div()
                 .absolute()
                 .left(px(lane.x * zoom + pan_x))
-                .top(px(26.0 * zoom + pan_y))
+                .top(px(lane.y * zoom + pan_y))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px((11.0 * zoom).clamp(9.0, 14.0)))
+                        .text_size(px((10.5 * zoom).clamp(9.0, 14.0)))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(tokens.text_muted)
                         .child(lane.title.clone()),
                 )
                 .child(
                     div()
-                        .text_size(px((10.5 * zoom).clamp(8.5, 13.0)))
+                        .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
                         .text_color(tokens.text_muted)
                         .child(format!("({})", lane.count)),
                 )
@@ -181,6 +192,147 @@ pub fn render_topology_canvas(
                 cx,
             )
         }))
+        .into_any_element()
+}
+
+fn group_visuals(kind: TopologyGroupKind, tokens: &crate::theme::UiTokens) -> (IconName, Hsla) {
+    match kind {
+        TopologyGroupKind::Compose => (IconName::Layers, tokens.accent_default),
+        TopologyGroupKind::Standalone => (IconName::Box, tokens.text_secondary),
+        TopologyGroupKind::Pod => (IconName::Boxes, tokens.status_amber),
+        TopologyGroupKind::Quadlet => (IconName::Terminal, tokens.status_green),
+        TopologyGroupKind::Unattached => (IconName::Database, tokens.text_muted),
+    }
+}
+
+fn group_tone(group: &TopologyGroup) -> StatusTone {
+    let status = group.status_text.to_ascii_lowercase();
+    if status.contains("failed") || status.contains("degraded") || status.contains("error") {
+        StatusTone::Rose
+    } else if group.active {
+        StatusTone::Green
+    } else {
+        StatusTone::Muted
+    }
+}
+
+fn render_topology_group_panel(
+    group: &TopologyGroup,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    is_selected: bool,
+    cx: &mut Context<crate::shell::AppRoot>,
+) -> AnyElement {
+    let tokens = cx.podpane_theme().tokens.clone();
+    let (icon, accent) = group_visuals(group.kind, &tokens);
+    let border_color = if is_selected {
+        tokens.accent_default
+    } else if group.kind == TopologyGroupKind::Pod {
+        tokens.status_amber_line
+    } else {
+        tokens.line_hairline
+    };
+    let pill_bg = match group.kind {
+        TopologyGroupKind::Pod => tokens.status_amber_soft,
+        TopologyGroupKind::Quadlet => tokens.status_green_soft,
+        TopologyGroupKind::Compose => tokens.accent_soft,
+        TopologyGroupKind::Standalone | TopologyGroupKind::Unattached => tokens.bg_control,
+    };
+    let pill_fg = match group.kind {
+        TopologyGroupKind::Pod => tokens.status_amber,
+        TopologyGroupKind::Quadlet => tokens.status_green,
+        TopologyGroupKind::Compose => tokens.accent_fg,
+        TopologyGroupKind::Standalone | TopologyGroupKind::Unattached => tokens.text_muted,
+    };
+
+    div()
+        .id(format!("topo-group-{}", group.id))
+        .test_support()
+        .absolute()
+        .left(px(group.x * zoom + pan_x))
+        .top(px(group.y * zoom + pan_y))
+        .w(px(group.width * zoom))
+        .h(px(group.height * zoom))
+        .rounded(tokens.radius_card)
+        .bg(tokens.bg_shell)
+        .border_1()
+        .border_color(border_color)
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px((3.0 * zoom).max(2.0)))
+                .h_full()
+                .bg(accent),
+        )
+        .child(
+            div()
+                .h(px(50.0 * zoom))
+                .pl(px(14.0 * zoom))
+                .pr(px(12.0 * zoom))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.0 * zoom))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0 * zoom))
+                        .child(lucide_icon(
+                            icon,
+                            px((14.0 * zoom).clamp(11.0, 20.0)),
+                            accent,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px((13.0 * zoom).clamp(11.0, 20.0)))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_primary)
+                                .truncate()
+                                .child(group.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0 * zoom))
+                                .py(px(2.0 * zoom))
+                                .rounded(px(4.0))
+                                .bg(pill_bg)
+                                .text_size(px((9.0 * zoom).clamp(8.0, 13.0)))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(pill_fg)
+                                .child(group.kind.label().to_uppercase()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0 * zoom))
+                                .child(StatusDot::new(group_tone(group)))
+                                .child(
+                                    div()
+                                        .text_size(px((10.5 * zoom).clamp(9.0, 15.0)))
+                                        .text_color(tokens.text_secondary)
+                                        .child(group.status_text.clone()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl(px(21.0 * zoom))
+                        .text_size(px((10.5 * zoom).clamp(9.0, 15.0)))
+                        .text_color(tokens.text_muted)
+                        .truncate()
+                        .child(group.subtitle.clone()),
+                ),
+        )
         .into_any_element()
 }
 

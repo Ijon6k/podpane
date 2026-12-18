@@ -87,6 +87,41 @@ impl TopologyNodeKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopologyGroupKind {
+    Compose,
+    Standalone,
+    Pod,
+    Quadlet,
+    Unattached,
+}
+
+impl TopologyGroupKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compose => "Compose",
+            Self::Standalone => "Standalone",
+            Self::Pod => "Pod",
+            Self::Quadlet => "Quadlet",
+            Self::Unattached => "Resources",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyGroup {
+    pub id: String,
+    pub label: String,
+    pub subtitle: String,
+    pub kind: TopologyGroupKind,
+    pub status_text: String,
+    pub active: bool,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopologyNode {
     pub id: String,
@@ -103,6 +138,7 @@ pub struct TopologyNode {
     pub status_text: String,
     pub mono_meta: Option<String>,
     pub group_label: Option<String>,
+    pub group_id: Option<String>,
     pub entity_id: Option<String>,
     pub details: Vec<(String, String)>,
 }
@@ -120,7 +156,9 @@ pub struct TopologyLaneHeader {
     pub column: TopologyColumn,
     pub title: String,
     pub x: f32,
+    pub y: f32,
     pub count: usize,
+    pub group_id: Option<String>,
 }
 
 pub type IncidentEdgePair<'a> = (&'a TopologyEdge, &'a TopologyNode);
@@ -135,6 +173,7 @@ pub struct IncidentEdges<'a> {
 pub struct TopologyGraph {
     pub mode: TopologyMode,
     pub runtime: RuntimeKind,
+    pub groups: Vec<TopologyGroup>,
     pub nodes: Vec<TopologyNode>,
     pub edges: Vec<TopologyEdge>,
     pub lanes: Vec<TopologyLaneHeader>,
@@ -176,16 +215,26 @@ impl TopologyGraph {
     }
 
     pub fn canvas_bounds(&self) -> (f32, f32) {
+        let max_group_x = self
+            .groups
+            .iter()
+            .map(|g| g.x + g.width + 64.0)
+            .fold(1040.0_f32, f32::max);
+        let max_group_y = self
+            .groups
+            .iter()
+            .map(|g| g.y + g.height + 64.0)
+            .fold(520.0_f32, f32::max);
         let max_x = self
             .nodes
             .iter()
             .map(|n| n.x + n.width + 64.0)
-            .fold(1040.0_f32, f32::max);
+            .fold(max_group_x, f32::max);
         let max_y = self
             .nodes
             .iter()
             .map(|n| n.y + n.height + 64.0)
-            .fold(520.0_f32, f32::max);
+            .fold(max_group_y, f32::max);
         (max_x, max_y)
     }
 }
@@ -374,5 +423,179 @@ mod tests {
                 assert!(pair[0].y + pair[0].height <= pair[1].y);
             }
         }
+    }
+
+    #[test]
+    fn groups_isolate_compose_stacks_and_share_scoped_resources() {
+        let mut snap = base_snapshot(RuntimeKind::Docker);
+        let mut web = ContainerSummary::new(
+            ContainerId::new("web1234567890"),
+            "/web",
+            "nginx:1.27",
+            ContainerState::Running,
+        );
+        web.stack = Some("alpha".to_string());
+        web.ports.push(PortBinding::new(8080, 80, "tcp"));
+        let mut api = ContainerSummary::new(
+            ContainerId::new("api1234567890"),
+            "/api",
+            "node:22",
+            ContainerState::Running,
+        );
+        api.stack = Some("beta".to_string());
+        let solo = ContainerSummary::new(
+            ContainerId::new("solo1234567890"),
+            "/scratch",
+            "busybox:1.36",
+            ContainerState::Exited {
+                exit_code: 0,
+                oom_killed: false,
+            },
+        );
+        let mut shared = NetworkSummary::new(
+            NetworkId("n-shared".to_string()),
+            "shared",
+            NetworkDriver::Bridge,
+        );
+        shared.attached = vec![
+            AttachedEndpoint {
+                container_id: "web1234567890".to_string(),
+                container_name: "web".to_string(),
+                ipv4_address: None,
+                ipv6_address: None,
+                mac_address: None,
+            },
+            AttachedEndpoint {
+                container_id: "api1234567890".to_string(),
+                container_name: "api".to_string(),
+                ipv4_address: None,
+                ipv6_address: None,
+                mac_address: None,
+            },
+        ];
+        let mut alpha_net = NetworkSummary::new(
+            NetworkId("n-alpha".to_string()),
+            "alpha_internal",
+            NetworkDriver::Bridge,
+        );
+        alpha_net.attached.push(AttachedEndpoint {
+            container_id: "web1234567890".to_string(),
+            container_name: "web".to_string(),
+            ipv4_address: None,
+            ipv6_address: None,
+            mac_address: None,
+        });
+        let mut volume = VolumeSummary::new("alpha_data", "local", "/var/lib/alpha");
+        volume.attached_to.push("web".to_string());
+
+        snap.containers.extend([web, api, solo]);
+        snap.networks.extend([shared, alpha_net]);
+        snap.volumes.push(volume);
+
+        let graph = build_topology_graph(TopologyMode::Compose, &snap);
+        let alpha = graph.groups.iter().find(|g| g.id == "stack:alpha").unwrap();
+        let beta = graph.groups.iter().find(|g| g.id == "stack:beta").unwrap();
+        assert_eq!(alpha.kind, TopologyGroupKind::Compose);
+        assert_eq!(alpha.status_text, "1/1 running");
+        assert!(beta.y + beta.height <= alpha.y || alpha.y + alpha.height <= beta.y);
+        assert!(graph.groups.iter().any(|g| g.id == "standalone"));
+
+        let web_node = graph.node_by_id("svc:web").unwrap();
+        assert_eq!(web_node.group_id.as_deref(), Some("stack:alpha"));
+        assert_eq!(
+            graph.node_by_id("svc:api").unwrap().group_id.as_deref(),
+            Some("stack:beta")
+        );
+        assert_eq!(
+            graph
+                .node_by_id("net:alpha_internal")
+                .unwrap()
+                .group_id
+                .as_deref(),
+            Some("stack:alpha")
+        );
+        for group_id in ["stack:alpha", "stack:beta"] {
+            let scoped_id = format!("net:shared@{}", group_id.replace(':', "-"));
+            assert!(graph.nodes.iter().any(|n| {
+                n.id == scoped_id && n.group_id.as_deref() == Some(group_id) && n.label == "shared"
+            }));
+        }
+    }
+
+    #[test]
+    fn pods_and_quadlets_show_their_own_units_and_triggers() {
+        let mut snap = base_snapshot(RuntimeKind::PodmanRootless);
+        let member = ContainerSummary::new(
+            ContainerId::new("appweb123456"),
+            "/app-web",
+            "nginx:1.27",
+            ContainerState::Running,
+        );
+        let outsider = ContainerSummary::new(
+            ContainerId::new("other12345678"),
+            "/other",
+            "alpine:3.20",
+            ContainerState::Running,
+        );
+        let mut pod = PodSummary::new(PodId("p-app".to_string()), "app", "Running");
+        pod.container_count = 1;
+        pod.container_names.push("app-web".to_string());
+        let mut unit = QuadletUnit::new(
+            "web.container",
+            QuadletKind::Container,
+            "web.service",
+            SystemdScope::UserRootless,
+        );
+        unit.active_state = SystemdActiveState::ActiveRunning;
+        let network_unit = QuadletUnit::new(
+            "web.network",
+            QuadletKind::Network,
+            "web-network.service",
+            SystemdScope::UserRootless,
+        );
+        snap.containers.extend([member, outsider]);
+        snap.pods.push(pod);
+        snap.quadlets.extend([unit, network_unit]);
+
+        let pods = build_topology_graph(TopologyMode::Pod, &snap);
+        assert!(
+            pods.groups
+                .iter()
+                .any(|g| g.id == "pod-group:app" && g.kind == TopologyGroupKind::Pod)
+        );
+        let pod_node = pods.node_by_id("pod:app").unwrap();
+        assert_eq!(pod_node.group_id.as_deref(), Some("pod-group:app"));
+        assert!(
+            pods.edges
+                .iter()
+                .any(|e| e.from_id == "pod:app" && e.to_id == "svc:app-web" && e.label == "member")
+        );
+        assert!(pods.node_by_id("svc:app-web").is_some());
+        assert!(pods.node_by_id("svc:other").is_none());
+
+        let quadlets = build_topology_graph(TopologyMode::Quadlet, &snap);
+        assert!(
+            quadlets
+                .groups
+                .iter()
+                .any(|g| g.id == "quadlet-group:user" && g.kind == TopologyGroupKind::Quadlet)
+        );
+        assert!(quadlets.node_by_id("systemd:web.service").is_some());
+        assert!(
+            quadlets
+                .edges
+                .iter()
+                .any(|e| e.from_id == "systemd:web.service"
+                    && e.to_id == "quadlet:web.container"
+                    && e.label == "generates")
+        );
+        assert!(
+            quadlets
+                .edges
+                .iter()
+                .any(|e| e.from_id == "quadlet:web.container"
+                    && e.to_id == "quadlet:web.network"
+                    && e.label == "Requires=")
+        );
     }
 }

@@ -1061,8 +1061,8 @@ fn host_switcher_three_dot_menu_renames_and_deletes_host(cx: &mut TestAppContext
         );
 
         let menu_id = format!("host-menu-{}", host_id.as_str());
-        let rename_btn_id = format!("host-rename-btn-{}", host_id.as_str());
-        let rename_save_id = format!("host-rename-save-{}", host_id.as_str());
+        let edit_btn_id = format!("host-edit-btn-{}", host_id.as_str());
+        let save_btn_id = "connect-host-save".to_string();
         let delete_btn_id = format!("host-delete-btn-{}", host_id.as_str());
 
         window.click(menu_id.clone(), cx);
@@ -1071,11 +1071,16 @@ fn host_switcher_three_dot_menu_renames_and_deletes_host(cx: &mut TestAppContext
             Some(&host_id)
         );
 
-        window.click(rename_btn_id, cx);
+        window.click(edit_btn_id, cx);
         assert_eq!(
-            root.read(cx).state().read(cx).renaming_host_id.as_ref(),
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::EditHost
+        );
+        assert_eq!(
+            root.read(cx).state().read(cx).editing_host_id.as_ref(),
             Some(&host_id)
         );
+        window.render_frame(cx);
 
         root.update(cx, |app_root, cx| {
             app_root.host_rename_input.update(cx, |i, cx| {
@@ -1083,7 +1088,7 @@ fn host_switcher_three_dot_menu_renames_and_deletes_host(cx: &mut TestAppContext
             });
         });
         window.render_frame(cx);
-        window.click(rename_save_id, cx);
+        window.click(save_btn_id, cx);
 
         let renamed_label = root
             .read(cx)
@@ -1096,7 +1101,13 @@ fn host_switcher_three_dot_menu_renames_and_deletes_host(cx: &mut TestAppContext
             .label
             .clone();
         assert_eq!(renamed_label, "nas-lab");
+        assert_eq!(
+            root.read(cx).state().read(cx).active_overlay,
+            ActiveOverlay::None
+        );
 
+        window.render_frame(cx);
+        window.click("host-switcher-btn", cx);
         window.click(menu_id, cx);
         window.click(delete_btn_id, cx);
         assert!(
